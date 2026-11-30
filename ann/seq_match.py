@@ -2,16 +2,45 @@ from __future__ import annotations
 
 from typing import Any, List, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 from torch import Tensor
 
 _LEN_GATE_L0 = 5.0
+_POOL_SCORE_ELEMENTS = 8 * 1024 * 1024
 __all__ = ["SeqMatcher", "kadane_rows", "len_gate"]
 
 def len_gate(lens: Optional[Tensor]) -> Optional[Tensor]:
     if lens is None:
         return None
     return (lens.float() / _LEN_GATE_L0).clamp(max=1.0)
+
+
+def _positive_runs_cpu(x: np.ndarray, valid: Optional[np.ndarray], return_index: bool):
+    batch, steps = x.shape
+    cur = np.zeros(batch, dtype=x.dtype)
+    best = np.zeros_like(cur)
+    start = np.zeros(batch, dtype=np.int64)
+    best_len = np.zeros_like(start)
+    best_start = np.full_like(start, -1)
+    with np.errstate(over="ignore", invalid="ignore"):
+        for t in range(steps):
+            column = x[:, t]
+            positive = column > 0
+            if valid is not None:
+                positive &= valid[:, t]
+            reset = ~positive
+            np.copyto(cur, 0, where=reset)
+            np.copyto(start, t + 1, where=reset)
+            np.add(cur, column, out=cur, where=positive)
+            better = cur > best
+            np.copyto(best, cur, where=better)
+            np.copyto(best_len, t + 1 - start, where=better)
+            if return_index:
+                np.copyto(best_start, start, where=better)
+    result = torch.from_numpy(best), torch.from_numpy(best_len)
+    return (*result, torch.from_numpy(best_start)) if return_index else result
+
 
 def kadane_rows(
     X: Tensor,
@@ -21,6 +50,14 @@ def kadane_rows(
 ) -> Tuple[Tensor, Tensor]:
     if X.dim() != 2:
         raise ValueError(f"kadane_rows 需要二维矩阵，收到 {tuple(X.shape)}")
+    if (type(X) is Tensor and X.device.type == "cpu" and X.layout == torch.strided
+            and X.dtype in (torch.float32, torch.float64) and not X.requires_grad
+            and not X.is_neg()
+            and (valid is None or (type(valid) is Tensor and valid.device == X.device
+                                   and valid.layout == torch.strided
+                                   and valid.dtype == torch.bool and valid.shape == X.shape))):
+        return _positive_runs_cpu(X.numpy(), None if valid is None else valid.numpy(),
+                                  return_index)
     B, T = int(X.shape[0]), int(X.shape[1])
     dev = X.device
     zero = X.new_zeros(B)
@@ -29,18 +66,25 @@ def kadane_rows(
     best_n = torch.zeros(B, dtype=torch.long, device=dev)
     cur = zero.clone()
     cur_s = torch.zeros(B, dtype=torch.long, device=dev)
+    floating = X.is_floating_point()
     for t in range(T):
         x = X[:, t]
         if valid is not None:
             x = torch.where(valid[:, t], x, zero)
         pos = x > 0
-        restart = (~pos) | (cur <= 0)
-        cur = torch.where(restart, x.clamp_min(0.0), cur + x)
-        cur = torch.where(pos, cur, zero)
-        cur_s = torch.where(restart, torch.full_like(cur_s, t), cur_s)
+        if floating:
+            cur = torch.where(pos, cur + x, zero)
+            cur_s = torch.where(pos, cur_s, t + 1)
+        else:
+            # An overflowing integer sum can become non-positive mid-run.
+            restart = (~pos) | (cur <= 0)
+            cur = torch.where(restart, x.clamp_min(0.0), cur + x)
+            cur = torch.where(pos, cur, zero)
+            cur_s = torch.where(restart, t, cur_s)
         better = pos & (cur > best)
         best = torch.where(better, cur, best)
-        best_s = torch.where(better, cur_s, best_s)
+        if return_index:
+            best_s = torch.where(better, cur_s, best_s)
         best_n = torch.where(better, (t - cur_s + 1).to(torch.long), best_n)
     if return_index:
         return best, best_n, best_s
@@ -101,10 +145,13 @@ class SeqMatcher:
     ) -> Tensor:
         A = self._prep(ref_feat)
         B = self._prep(b_feat)
-        C = (A @ B.t()).clamp_min(0.0)
+        C = A @ B.t()
         th = float(self.theta)
+        # Tiny thresholds can round to zero in the matmul dtype.
+        if not (th >= torch.finfo(C.dtype).tiny):
+            C = C.clamp_min(0.0)
         if th > 0.0:
-            C = torch.where(C >= th, C, torch.zeros_like(C))
+            C.masked_fill_(~(C >= th), 0.0)
         gb = len_gate(freq_b)
         if gb is not None:
             C = C * gb.reshape(1, -1).to(C.device)
@@ -130,7 +177,7 @@ class SeqMatcher:
         freq_b: Optional[Tensor] = None,
     ) -> Tuple[float, int, int]:
         S = self.score_matrix(ref_feat, b_feat, freq_a, freq_b)
-        _rowmax = S.max(dim=1).values if int(S.shape[1]) > 0 else S.new_zeros(int(S.shape[0]))
+        _rowmax = S.amax(dim=1) if int(S.shape[1]) > 0 else S.new_zeros(int(S.shape[0]))
         _sum, _len, _i0 = kadane_rows(_rowmax.reshape(1, -1), return_index=True)
         return float(_sum[0]) if int(_len[0]) > 0 else 0.0, int(_len[0]), int(_i0[0])
 
@@ -230,9 +277,6 @@ class SeqMatcher:
 
         T = max(nq, m_max)
         _nq_v = int(nq) if query_valid is None else max(0, min(int(query_valid), int(nq)))
-        rows = qp.new_zeros(B, T, kdim)
-        rows[:, :nq] = qp
-
         _ckey = (tuple(id(f) for f in feats), int(T), int(_nq_v),
                  None if cand_valid is None else tuple(cand_valid))
         _cgot = self._cand_cache.get(_ckey)
@@ -241,22 +285,20 @@ class SeqMatcher:
             cols, mask, gb_pad = _cgot[0], _cgot[1], _cgot[2]
         else:
             self._cand_miss += 1
-            cols = qp.new_zeros(B, T, kdim)
+            cols = qp.new_zeros(B, m_max, kdim)
             for b, (f, ln) in enumerate(zip(feats, lengths)):
                 cols[b, :ln] = self._prep(f)
 
-            mask = torch.zeros(B, T, T, dtype=torch.bool, device=rows.device)
+            valid_lengths = lengths.copy()
             for b, ln in enumerate(lengths):
-
-                _lv = int(ln)
-
                 if cand_valid is not None and b < len(cand_valid) and cand_valid[b] is not None:
-                    _lv = min(_lv, max(0, int(cand_valid[b])))
-                mask[b, :_nq_v, :_lv] = True
+                    valid_lengths[b] = min(ln, max(0, int(cand_valid[b])))
+            valid_cols = torch.tensor(valid_lengths, device=qp.device)
+            mask = torch.arange(m_max, device=qp.device) < valid_cols[:, None]
             _gb_list = [len_gate(fq) for fq in freqs]
             gb_pad = None
             if any(g is not None for g in _gb_list):
-                gb_pad = qp.new_ones(B, T)
+                gb_pad = qp.new_ones(B, m_max)
                 for b, (g, ln) in enumerate(zip(_gb_list, lengths)):
                     if g is not None:
                         gb_pad[b, :ln] = g.to(gb_pad.device).reshape(-1)
@@ -282,33 +324,35 @@ class SeqMatcher:
                 if not _ids:
                     continue
                 for _j, _tid in enumerate(_ids):
-                    if int(_tid) in bad_ids and _j < int(mask.shape[2]):
-                        mask[_b, :, _j] = False
+                    if int(_tid) in bad_ids and _j < m_max:
+                        mask[_b, _j] = False
 
-        _excl_backup = None
+        excluded = None
         if exclude_slot is not None:
-            for _b, _sl in enumerate(slots):
-                if int(_sl) == int(exclude_slot):
-                    _excl_backup = (int(_b), mask[int(_b)].clone())
-                    mask[int(_b)] = False
-                    break
+            excluded_slot = int(exclude_slot)
+            excluded = next((b for b, slot in enumerate(slots) if slot == excluded_slot), None)
 
-        C = torch.bmm(rows, cols.transpose(1, 2)).clamp_min(0.0)
-        _th = float(self.theta)
-        if _th > 0.0:
-            C = torch.where(C >= _th, C, torch.zeros_like(C))
-
-        if gb_pad is not None:
-            C = C * gb_pad.reshape(B, 1, T)
-        C = torch.where(mask, C, torch.zeros_like(C))
-
-        _rowmax, _rowarg = C.max(dim=2)
-        if int(nq) < int(T):
-            _rowmax[:, nq:] = 0.0
-        sums, lens = kadane_rows(_rowmax)
-        scores = torch.where(lens > 0, sums, torch.zeros_like(sums))
-        if _excl_backup is not None:
-            mask[_excl_backup[0]] = _excl_backup[1]
+        # Each candidate shares the same query. Bound the temporary similarity
+        # matrix independently of the outer recall chunk and its ranking order.
+        rowmax = qp.new_empty(B, _nq_v)
+        chunk = max(1, _POOL_SCORE_ELEMENTS // max(1, _nq_v * m_max))
+        for start in range(0, B, chunk):
+            end = min(start + chunk, B)
+            rows = qp[:_nq_v].expand(end - start, -1, -1)
+            similarities = torch.bmm(rows, cols[start:end].transpose(1, 2))
+            if self.theta > 0.0:
+                similarities.masked_fill_(~(similarities >= self.theta), 0.0)
+            else:
+                similarities.clamp_min_(0.0)
+            if gb_pad is not None:
+                similarities.mul_(gb_pad[start:end, None, :])
+            similarities.masked_fill_(~mask[start:end, None, :], 0.0)
+            if excluded is not None and start <= excluded < end:
+                similarities[excluded - start].zero_()
+            rowmax[start:end] = (similarities.max(dim=2).values if similarities.requires_grad
+                                 else similarities.amax(dim=2))
+            del similarities
+        scores, lens = kadane_rows(rowmax)
 
         if len(self._sp_cache) >= int(self._sp_max):
             self._sp_cache.clear()

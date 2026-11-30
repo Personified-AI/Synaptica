@@ -13,7 +13,7 @@ def capture_chunked(backend, input_ids, layer: int, spans, attn_cfg,
     from ..chunked_attn import chunked_attention_multi as _chunked_attention_multi
 
     n_rows = int(input_ids.shape[-1])
-    aggregator = SegmentAggregator(spans, attn_cfg, num_rows=n_rows)
+    aggregator = SegmentAggregator(spans, attn_cfg, num_rows=n_rows, defer_host=True)
 
     cfgs = []
     for _owner in (getattr(backend, "model", None),
@@ -58,26 +58,47 @@ class _DecodeMassAggregator:
         self.M = len(self.spans)
         self.num_rows = int(num_rows)
         self.gen_start = int(gen_start)
+        self.first_attention_row = self.gen_start
         self.best = torch.full((self.M,), float("-inf"), dtype=torch.float32)
         self.rows_seen = 0
+        self._last_span_start = max(c for c, _d in self.spans)
+        span_ids = torch.full((max(d for _c, d in self.spans),), self.M,
+                              dtype=torch.long, device="cpu")
+        for j, (c, d) in enumerate(self.spans):
+            span_ids[c:d] = j
+        self._span_ids = {span_ids.device: span_ids}
 
     def add_rows(self, rows: torch.Tensor, offset: int = 0) -> None:
         n = int(rows.shape[0])
         lo_local = max(0, self.gen_start - int(offset))
         if lo_local >= n:
             return
-        sub = rows[lo_local:].detach().float().cpu()
-        for j, (c, d) in enumerate(self.spans):
-            if d > c:
-                v = float(sub[:, c:d].max())
-                if v > float(self.best[j]):
+        span_ids = self._span_ids.get(rows.device)
+        if span_ids is None:
+            span_ids = self._span_ids[torch.device("cpu")].to(rows.device)
+            self._span_ids[rows.device] = span_ids
+        best_by_token = rows[lo_local:, :span_ids.numel()].detach().amax(dim=0).float()
+        self.best = self.best.to(rows.device)
+        if best_by_token.numel() <= self._last_span_start:
+            for j, (c, d) in enumerate(self.spans):
+                v = best_by_token[c:d].max()
+                if v > self.best[j]:
                     self.best[j] = v
-        self.rows_seen += int(sub.shape[0])
+        else:
+            # Uncovered columns share the extra bucket, which is discarded.
+            block_best = best_by_token.new_full((self.M + 1,), float("-inf"))
+            block_best.scatter_reduce_(0, span_ids[:best_by_token.numel()],
+                                       best_by_token, reduce="amax")
+            block_best = block_best[:self.M]
+            # A NaN in this block's maximum leaves that span's best unchanged.
+            self.best = torch.where(block_best > self.best, block_best, self.best)
+        self.rows_seen += n - lo_local
 
     def result(self, slots: Sequence[int]) -> Dict[int, float]:
         out: Dict[int, float] = {}
+        values = self.best.tolist()
         for j, slot in enumerate(slots):
-            v = float(self.best[j])
+            v = values[j]
             if v != float("-inf"):
                 out[int(slot)] = v
         return out

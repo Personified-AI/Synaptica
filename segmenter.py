@@ -23,7 +23,9 @@ class BlockSegmenter:
     def segment(
         self, hidden: Tensor, mask: Tensor = None, *, is_final: bool = True
     ) -> List[Tuple[int, int]]:
-        t = int(hidden.shape[0])
+        return self.spans_for_length(int(hidden.shape[0]))
+
+    def spans_for_length(self, t: int) -> List[Tuple[int, int]]:
         if t <= 0:
             return []
         w = self.segment_tokens

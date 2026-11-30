@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import math
 import os
 from array import array
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -21,6 +23,9 @@ _POOL_CHUNK = 8192
 
 
 def _pack_bits(bits: Tensor) -> Tensor:
+    if bits.device.type == "cpu" and bits.dtype == torch.bool:
+        packed = np.packbits(bits.numpy(), bitorder="little")
+        return torch.from_numpy(packed)
     b = bits.to(torch.int64).reshape(-1)
     pad = (-int(b.numel())) % 8
     if pad:
@@ -32,9 +37,9 @@ def _pack_bits(bits: Tensor) -> Tensor:
 
 def _unpack_bits(packed: Tensor, n: int) -> Tensor:
     if packed.device.type == "cpu":
-        _arr = np.frombuffer(packed.contiguous().numpy().tobytes(), dtype=np.uint8)
-        out = np.unpackbits(_arr, bitorder="little")[: int(n)]
-        return torch.from_numpy(out.copy()).to(torch.float32)
+        raw = packed.contiguous().numpy().view(np.uint8).reshape(-1)
+        out = np.unpackbits(raw, bitorder="little")[: int(n)]
+        return torch.from_numpy(out).to(torch.float32)
     col = packed.to(torch.int64).reshape(-1, 1)
     shifts = torch.arange(8, dtype=torch.int64)
     out = ((col >> shifts) & 1).reshape(-1)[: int(n)]
@@ -113,7 +118,7 @@ class SynapticaMemory:
         self._file_pending: Dict[int, bytes] = {}
 
         self.max_cached_segments = int(max_cached_segments)
-        self._cache_order: List[int] = []
+        self._cache_order: OrderedDict[int, None] = OrderedDict()
 
         self.node = SynapticaNode(
             input_size=self.input_size,
@@ -466,7 +471,7 @@ class SynapticaMemory:
             for k, v in state["payloads"].items()
         }
 
-        self._cache_order = sorted(self.payloads)
+        self._cache_order = OrderedDict.fromkeys(sorted(self.payloads))
         self._pattern_cache.clear()
         self._slot_ver.clear()
         self.embedding_dim = int(state["embedding_dim"])
@@ -553,14 +558,14 @@ class SynapticaMemory:
         return index
 
     def _next_free_slot(self) -> int:
-        used = set(int(s) for s in self.payloads)
-        if self.file is not None:
-            used |= set(int(s) for s in self.file.slots())
-            used |= set(int(s) for s in self._file_ids)
-        if self.segment_store is not None:
-            used |= set(int(s) for s in self.segment_store.slots)
         i = 0
-        while i in used:
+        if self.file is None and self.segment_store is None:
+            while i in self.payloads:
+                i += 1
+            return i
+        while (i in self.payloads
+               or (self.file is not None and (i in self._file_ids or self.file.has(i)))
+               or (self.segment_store is not None and self.segment_store.has(i))):
             i += 1
         return i
 
@@ -616,7 +621,7 @@ class SynapticaMemory:
             return None
         bits = torch.as_tensor(pat).reshape(-1) != 0
         packed = _pack_bits(bits)
-        raw = bytes(packed.contiguous().numpy().astype(np.uint8).tobytes())
+        raw = packed.contiguous().numpy().tobytes()
         if len(raw) < 1024:
             raw = raw + b"\x00" * (1024 - len(raw))
         return raw[:1024]
@@ -648,7 +653,7 @@ class SynapticaMemory:
         if scale < 1.0:
             scale = 1.0
         packed = _pack_bits(bits)
-        recon = _unpack_bits(packed, n) / scale
+        recon = bits.to(torch.float32) / scale
         keep = None if torch.equal(recon, dense) else dense
         self._pattern_cache[int(slot)] = (
             int(self._slot_ver.get(int(slot), 0)),
@@ -713,8 +718,13 @@ class SynapticaMemory:
         _hit = self._c_pool_aux.get(_key)
         if _hit is not None:
             return _hit
-        _cand_valid = [self.valid_len(self.segment_token_ids(int(s))) for s in pool]
-        _cand_ids = [self.segment_token_ids(int(s)) or [] for s in pool]
+        if self.segment_store is None:
+            token_ids = [self.segment_token_ids(int(s)) for s in pool]
+            _cand_valid = [self.valid_len(ids) for ids in token_ids]
+            _cand_ids = [ids or [] for ids in token_ids]
+        else:
+            _cand_valid = [self.valid_len(self.segment_token_ids(int(s))) for s in pool]
+            _cand_ids = [self.segment_token_ids(int(s)) or [] for s in pool]
         _bad_ids = set(int(x) for x in (getattr(self, "special_token_ids", None) or ()))
         out = (_cand_valid, _cand_ids, _bad_ids)
         if len(self._c_pool_aux) >= 8:
@@ -781,12 +791,12 @@ class SynapticaMemory:
         s = int(slot)
         pend = self._file_ids.get(s)
         if pend is not None:
-            return [int(x) for x in pend]
+            return pend.copy()
         if self.file is not None:
             got = self.file.segment_ids(s)
             if got is None:
                 return None
-            return [int(x) for x in got]
+            return got.tolist()
         p = self.payloads.get(s)
         if p is None and self.segment_store is not None:
             got = self.segment_store.read(s)
@@ -797,6 +807,8 @@ class SynapticaMemory:
                 p = self.payloads[s]
         if p is None:
             return None
+        if isinstance(p, array) and p.typecode == "i":
+            return p.tolist()
         if isinstance(p, torch.Tensor):
             return [int(x) for x in p.reshape(-1).tolist()]
         return [int(x) for x in p]
@@ -816,7 +828,7 @@ class SynapticaMemory:
         import hashlib
 
         t = pat.detach().to("cpu", torch.float32).contiguous()
-        return int.from_bytes(hashlib.md5(t.numpy().tobytes()).digest()[:8], "little")
+        return int.from_bytes(hashlib.md5(t.numpy()).digest()[:8], "little")
 
     def find_by_pattern(self, pat) -> Optional[int]:
         key = self.pattern_key(pat)
@@ -869,12 +881,11 @@ class SynapticaMemory:
 
     def _touch_cache(self, slot: int) -> None:
         s = int(slot)
-        if s in self._cache_order:
-            self._cache_order.remove(s)
-        self._cache_order.append(s)
+        self._cache_order[s] = None
+        self._cache_order.move_to_end(s)
         cap = int(self.max_cached_segments)
         while cap > 0 and len(self._cache_order) > cap:
-            old = self._cache_order.pop(0)
+            old, _ = self._cache_order.popitem(last=False)
             self.payloads.pop(old, None)
 
     def valid_len(self, token_ids: Optional[Sequence[int]]) -> Optional[int]:
@@ -1167,20 +1178,13 @@ class SynapticaMemory:
         self.node.mem = torch.zeros_like(self.node.mem)
         num = self.node.output_size
         dev = self.node.mem.device
-        seen = torch.zeros(num, dtype=self.node.mem.dtype, device=dev)
-        out = torch.zeros_like(seen)
-        s_prev = torch.zeros_like(seen)
+        dtype = self.node.mem.dtype
 
         idx = torch.tensor([int(i) for i in seed_slots], dtype=torch.long, device=dev)
         idx = idx[(idx >= 0) & (idx < num)]
         if idx.numel() == 0:
             raise ValueError("seed_slots 全部越界")
-        s_prev[idx] = 1.0
-
-        _gain = (
-            torch.ones_like(seen) if slot_gain is None
-            else slot_gain.to(seen.device, dtype=seen.dtype).clamp(0.2, 5.0)
-        )
+        gain = None if slot_gain is None else slot_gain.to(dev, dtype=dtype).clamp(0.2, 5.0)
         written = self.written_mask()
 
         if slot_upper_bound is not None:
@@ -1191,15 +1195,12 @@ class SynapticaMemory:
             written = written & _ubmask
         else:
             _ubmask = None
-        peak = torch.zeros_like(seen)
-
         _thr_t: Optional[Tensor] = None
         _au = getattr(self, "attn_u", None)
         if _au is not None and int(_au.numel()) > 0:
-            _n = int(seen.numel())
-            _u = torch.zeros(_n, dtype=torch.float32, device=seen.device)
-            _m = min(_n, int(_au.numel()))
-            _u[:_m] = _au[:_m].to(seen.device)
+            _u = torch.zeros(num, dtype=torch.float32, device=dev)
+            _m = min(num, int(_au.numel()))
+            _u[:_m] = _au[:_m].to(dev)
             _sel = _u[written] if bool(written.any()) else _u
             _pos = _sel[_sel > 0]
             _ref = float(_pos.median()) if int(_pos.numel()) else 0.0
@@ -1208,23 +1209,22 @@ class SynapticaMemory:
                 _thr_t = (_ref / _u).clamp(0.1, 10.0)
 
         _mb = float(self.lateral_cfg.mem_beta)
-        _dtype = self.node.mem.dtype
         lat = self.node.lateral
-        mem = torch.zeros(num, dtype=_dtype, device=dev)
-        peak = torch.zeros(num, dtype=_dtype, device=dev)
-        seen = torch.zeros(num, dtype=_dtype, device=dev)
-        out = torch.zeros(num, dtype=_dtype, device=dev)
-        s_prev = torch.zeros(num, dtype=_dtype, device=dev)
+        mem = torch.zeros(num, dtype=dtype, device=dev)
+        peak = torch.zeros_like(mem)
+        seen = torch.zeros_like(mem)
+        out = torch.zeros_like(mem)
+        s_prev = torch.zeros_like(mem)
         s_prev[idx] = 1.0
         touched = torch.unique(idx)
         frontier = touched
         n_seen = 0
 
         for t in range(int(steps)):
-            if slot_gain is None:
+            if gain is None:
                 di, dv = lat.spread(frontier, s_prev)
             else:
-                _ai, _av = lat.spread(frontier, s_prev, positive_only=True, gain=_gain)
+                _ai, _av = lat.spread(frontier, s_prev, positive_only=True, gain=gain)
                 _bi, _bv = lat.spread(frontier, s_prev, negative_only=True)
                 di, dv = _sparse_add(_ai, _av, _bi, _bv)
 
@@ -1245,19 +1245,19 @@ class SynapticaMemory:
                 _thr = self._threshold(mem, written, fire_ratio=float(fire_ratio),
                                        fire_theta=None)
                 _tv = torch.full((int(touched.numel()),), float(_thr),
-                                 dtype=_dtype, device=dev)
-            if slot_gain is not None:
-                _tv = _tv / _gain[touched]
+                                 dtype=dtype, device=dev)
+            if gain is not None:
+                _tv = _tv / gain[touched]
 
-            spk = (mem[touched] > _tv).to(_dtype) * _tv
+            spk = (mem[touched] > _tv).to(dtype) * _tv
             if int(t) == 0:
-                spk = torch.where(torch.isin(touched, idx), torch.ones_like(spk), spk)
+                spk = torch.where(s_prev[touched] > 0, torch.ones_like(spk), spk)
             spk = spk * (1.0 - seen[touched])
 
             if _ubmask is not None:
                 spk = spk * _ubmask[touched].to(spk.dtype)
             seen.index_copy_(
-                0, touched, torch.clamp(seen[touched] + (spk > 0).to(_dtype), 0.0, 1.0)
+                0, touched, torch.clamp(seen[touched] + (spk > 0).to(dtype), 0.0, 1.0)
             )
             out.index_copy_(0, touched, torch.clamp(out[touched] + spk, 0.0, 1.0))
             mem.index_copy_(0, touched, mem[touched] * (1.0 - spk))
@@ -1272,11 +1272,10 @@ class SynapticaMemory:
                 break
 
         self.node.mem = mem
-        order = [int(i) for i in out.nonzero().flatten().tolist()]
-        scores = [float(peak[i]) for i in order]
+        fired = out.nonzero().flatten()
         return RecallResult(
-            order=order,
-            scores=scores,
+            order=fired.tolist(),
+            scores=peak[fired].tolist(),
             spikes=out,
             membrane=peak,
         )
@@ -1296,6 +1295,11 @@ class SynapticaMemory:
         q = 1.0 - float(fire_ratio)
         if x.numel() == 1:
             return float(x.min())
+        # Quantile at zero sorts the full input and interpolates non-finite values.
+        if q == 0.0 and x.numel() <= 2 ** 24:
+            minimum = float(x.min())
+            if math.isfinite(minimum):
+                return minimum
         return float(torch.quantile(x, q))
 
     def __repr__(self) -> str:

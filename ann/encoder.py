@@ -150,7 +150,7 @@ class SynapticaEncoder:
         idx = f.topk(kk, dim=-1).indices
         out = torch.zeros_like(f)
         out.scatter_(-1, idx, 1.0)
-        return out.to(f.dtype)
+        return out
 
     def to(self, device: torch.device) -> "SynapticaEncoder":
         self.device = torch.device(device)

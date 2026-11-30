@@ -5,7 +5,7 @@ import mmap
 import os
 import struct
 import zlib
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -26,24 +26,35 @@ _META_LEN = struct.Struct("<I")
 _CRC = struct.Struct("<I")
 
 def _pread(fd: int, n: int, off: int) -> bytes:
-    os.lseek(fd, off, os.SEEK_SET)
-    out = bytearray()
+    pread = getattr(os, "pread", None)
+    if pread is None:
+        os.lseek(fd, off, os.SEEK_SET)
+        first = os.read(fd, n)
+    else:
+        first = pread(fd, n, off)
+    if len(first) == n or not first:
+        return first
+    out = bytearray(first)
     while len(out) < n:
-        chunk = os.read(fd, n - len(out))
+        remaining = n - len(out)
+        chunk = os.read(fd, remaining) if pread is None else pread(fd, remaining, off + len(out))
         if not chunk:
             break
         out += chunk
     return bytes(out)
 
 
-def _pwrite(fd: int, data: bytes, off: int) -> None:
-    os.lseek(fd, off, os.SEEK_SET)
+def _pwrite(fd: int, data: Union[bytes, memoryview], off: int) -> None:
+    pwrite = getattr(os, "pwrite", None)
+    if pwrite is None:
+        os.lseek(fd, off, os.SEEK_SET)
     view = memoryview(data)
     while len(view):
-        n = os.write(fd, view)
+        n = os.write(fd, view) if pwrite is None else pwrite(fd, view, off)
         if n <= 0:
             raise MemoryFileError("写入失败")
         view = view[n:]
+        off += n
 
 
 _BINARY = getattr(os, "O_BINARY", 0)
@@ -74,6 +85,7 @@ class MemoryFile:
         self._mem = np.empty(0, dtype=np.float32)
         self._dedup_key = np.empty(0, dtype=np.uint64)
         self._dedup_slot = np.empty(0, dtype=np.uint32)
+        self._dedup_off = 0
         self._delta: Dict[int, int] = {}
 
     @staticmethod
@@ -213,9 +225,8 @@ class MemoryFile:
             off = int(prev)
         for blk_off, n in reversed(blocks):
             buf = self._read(blk_off + _BLOCK_HDR.size, n * _SEG_ENTRY.size)
-            for i in range(n):
-                slot, seg_off, cnt, bmp_off = _SEG_ENTRY.unpack_from(buf, i * _SEG_ENTRY.size)
-                self._entries[int(slot)] = (int(seg_off), int(cnt), int(bmp_off))
+            for slot, seg_off, cnt, bmp_off in _SEG_ENTRY.iter_unpack(buf):
+                self._entries[slot] = (seg_off, cnt, bmp_off)
         if seen != self._segtbl_total:
             raise MemoryFileError(f"SEGTBL 条目数不符：{seen} vs {self._segtbl_total}")
 
@@ -227,7 +238,7 @@ class MemoryFile:
         self._dedup_key = arr["k"].astype(np.uint64, copy=True)
         self._dedup_slot = arr["s"].astype(np.uint32, copy=True)
 
-    def _append(self, data: bytes) -> int:
+    def _append(self, data: Union[bytes, memoryview]) -> int:
         off = self._size
         if data:
             _pwrite(self._fd, data, off)
@@ -322,33 +333,33 @@ class MemoryFile:
              mem: Any) -> None:
         raw_meta = json.dumps(meta, ensure_ascii=False).encode("utf-8")
         meta_off = self._append(_META_LEN.pack(len(raw_meta)) + raw_meta)
-        epos_off, epos_n = self._write_edges(epos)
-        eneg_off, eneg_n = self._write_edges(eneg)
-        self._epos = self._as_np(epos)
-        self._eneg = self._as_np(eneg)
+        pos_arrays = self._as_np(epos)
+        epos_off, epos_n = self._write_edges(pos_arrays)
+        neg_arrays = self._as_np(eneg)
+        eneg_off, eneg_n = self._write_edges(neg_arrays)
 
         if isinstance(mem, torch.Tensor):
             m = mem.detach().to("cpu", torch.float32).numpy().astype(np.float32, copy=True).reshape(-1)
         else:
             m = np.asarray(mem, dtype=np.float32).reshape(-1).copy()
-        mem_off = self._append(m.tobytes())
+        mem_off = self._append(memoryview(m).cast("B"))
         mem_n = int(m.size)
 
         dk, ds = self._merged_dedup()
-        if dk.size:
+        # Commit records can reference unchanged blocks from earlier commits.
+        dedup_off = self._dedup_off
+        if self._delta:
             rec = np.empty(int(dk.size), dtype=np.dtype([("k", "<u8"), ("s", "<u4")]))
             rec["k"] = dk
             rec["s"] = ds
-            dedup_off = int(self._append(rec.tobytes()))
-        else:
-            dedup_off = int(self._append(b""))
+            dedup_off = int(self._append(memoryview(rec).cast("B")))
 
+        segtbl_off = self._segtbl_head
         entries = sorted(self._dirty)
-        blk = _BLOCK_HDR.pack(int(self._segtbl_head), len(entries))
-        body = b"".join(_SEG_ENTRY.pack(int(s), int(self._entries[s][0]),
-                                        int(self._entries[s][1]), int(self._entries[s][2]))
-                        for s in entries)
-        segtbl_off = int(self._append(blk + body))
+        if entries:
+            blk = _BLOCK_HDR.pack(int(self._segtbl_head), len(entries))
+            body = b"".join(_SEG_ENTRY.pack(s, *self._entries[s]) for s in entries)
+            segtbl_off = int(self._append(blk + body))
         total = int(self._segtbl_total) + len(entries)
 
         seq = self._seq + 1
@@ -366,7 +377,9 @@ class MemoryFile:
         self._segtbl_total = total
         self._dirty.clear()
         self._meta = dict(meta)
+        self._epos, self._eneg = pos_arrays, neg_arrays
         self._mem = m
+        self._dedup_off = dedup_off
         self._dedup_key, self._dedup_slot = dk, ds
         self._delta.clear()
         self._pending.clear()
@@ -384,8 +397,8 @@ class MemoryFile:
             raise MemoryFileError(f"边表三段长度不一致：{s.size}/{d.size}/{v.size}")
         return s, d, v
 
-    def _write_edges(self, part: Tuple[Any, Any, Any]) -> Tuple[int, int]:
-        s, d, v = self._as_np(part)
+    def _write_edges(self, part: Tuple[np.ndarray, np.ndarray, np.ndarray]) -> Tuple[int, int]:
+        s, d, v = part
         n = int(s.size)
         if n == 0:
             return int(self._append(b"")), 0
@@ -393,18 +406,15 @@ class MemoryFile:
         rec["s"] = s
         rec["d"] = d
         rec["v"] = v
-        return int(self._append(rec.tobytes())), n
+        return int(self._append(memoryview(rec).cast("B"))), n
 
     def _merged_dedup(self):
-        if self._delta:
-            keys = np.fromiter(self._delta.keys(), dtype=np.uint64, count=len(self._delta))
-            slots = np.fromiter(self._delta.values(), dtype=np.uint32, count=len(self._delta))
-            all_k = np.concatenate([self._dedup_key, keys])
-            all_s = np.concatenate([self._dedup_slot, slots])
-        else:
-            all_k, all_s = self._dedup_key, self._dedup_slot
-        if all_k.size == 0:
-            return all_k, all_s
+        if not self._delta:
+            return self._dedup_key, self._dedup_slot
+        keys = np.fromiter(self._delta.keys(), dtype=np.uint64, count=len(self._delta))
+        slots = np.fromiter(self._delta.values(), dtype=np.uint32, count=len(self._delta))
+        all_k = np.concatenate([self._dedup_key, keys])
+        all_s = np.concatenate([self._dedup_slot, slots])
         order = np.argsort(all_k, kind="stable")
         all_k = all_k[order]
         all_s = all_s[order]

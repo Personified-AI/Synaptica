@@ -8,6 +8,7 @@ from torch import Tensor
 
 Span = Tuple[int, int]
 EdgeRow = List[Tuple[int, float]]
+_MAX_DEFERRED_ELEMENTS = 4 * 1024 * 1024
 
 
 @dataclass
@@ -82,7 +83,7 @@ def validate_spans(spans: Sequence[Span], T: int) -> List[Span]:
 class SegmentAggregator:
 
     def __init__(self, spans: Sequence[Span], cfg: Optional[AttentionGraphConfig] = None,
-                 *, num_rows: int) -> None:
+                 *, num_rows: int, defer_host: bool = False) -> None:
         self.cfg = cfg or AttentionGraphConfig()
         self.spans = validate_spans(spans, int(num_rows))
         self.T = int(num_rows)
@@ -92,75 +93,87 @@ class SegmentAggregator:
         for j, (c, d) in enumerate(self.spans):
             seg[c:d] = j
         self._col_seg = seg
-        self._sum_hi: Optional[Tensor] = None
-        self._sum_lo: Optional[Tensor] = None
-        self._sum_hi_gpu: Optional[Tensor] = None
-        self._sum_lo_gpu: Optional[Tensor] = None
+        self._sum_hi = torch.tensor([d - 1 for _c, d in self.spans], dtype=torch.long)
+        self._first_segment = next(i for i, (c, _d) in enumerate(self.spans) if c == 0)
+        ends = {d: j for j, (_c, d) in enumerate(self.spans)}
+        # A segment's left prefix is its predecessor's right prefix.
+        self._sum_prev = torch.tensor([ends.get(c, 0) for c, _d in self.spans],
+                                      dtype=torch.long)
+        self._sum_indices = {self._sum_hi.device: (self._sum_hi, self._sum_prev)}
+        self._defer_host = defer_host
+        self._pending_rows: List[Tuple[Tensor, Tensor]] = []
+        self._pending_elements = 0
         self._rows_seen = 0
 
-    def _build_sum_idx(self) -> None:
-        self._sum_hi = torch.tensor([d - 1 for _c, d in self.spans], dtype=torch.long)
-        self._sum_lo = torch.tensor([c - 1 if c > 0 else -1 for c, _d in self.spans],
-                                    dtype=torch.long)
-
-    def _col_sum(self, rows: Tensor) -> Tensor:
-        if self._sum_hi is None:
-            self._build_sum_idx()
-        cs = torch.cumsum(rows, dim=1)
-        out = cs[:, self._sum_hi]
-        has_lo = self._sum_lo >= 0
-        if bool(has_lo.any()):
-            lo_vals = cs[:, self._sum_lo.clamp(min=0)]
-            out = out - torch.where(has_lo.view(1, -1), lo_vals,
-                                    torch.zeros_like(lo_vals))
+    def _col_sum(self, rows: Tensor, *, causal_prefix: bool) -> Tensor:
+        indices = self._sum_indices.get(rows.device)
+        if indices is None:
+            indices = self._sum_hi.to(rows.device), self._sum_prev.to(rows.device)
+            self._sum_indices[rows.device] = indices
+        hi, prev = indices
+        if causal_prefix and rows.shape[1] < self.T:
+            # Causal blocks omit trailing zeros. Their prefix sums are constant there.
+            last = rows.shape[1] - 1
+            hi = hi.clamp_max(last)
+        cs = torch.cumsum(rows, dim=1, dtype=torch.float32)
+        out = cs.index_select(1, hi)
+        if self.M > 1:
+            previous = out.index_select(1, prev)
+            previous[:, self._first_segment] = 0.0
+            out.sub_(previous)
         return out
-
-    def _col_sum_gpu(self, rows: Tensor) -> Tensor:
-        if self._sum_hi is None:
-            self._build_sum_idx()
-        dev = rows.device
-        if self._sum_hi_gpu is None or self._sum_hi_gpu.device != dev:
-            self._sum_hi_gpu = self._sum_hi.to(dev)
-            self._sum_lo_gpu = self._sum_lo.to(dev)
-        cs = torch.cumsum(rows, dim=1)
-        out = cs[:, self._sum_hi_gpu]
-        has_lo = self._sum_lo >= 0
-        if bool(has_lo.any()):
-            lo_vals = cs[:, self._sum_lo_gpu.clamp(min=0)]
-            out = out - torch.where(has_lo.view(1, -1).to(dev),
-                                    lo_vals, torch.zeros_like(lo_vals))
-        return out
-
 
     def add_rows(self, rows: Tensor, offset: int = 0) -> None:
-        rows_g = rows.detach().float()
-        n = int(rows_g.shape[0])
+        self._add_rows(rows, offset, causal_prefix=False)
+
+    def add_causal_rows(self, rows: Tensor, offset: int = 0) -> None:
+        self._add_rows(rows, offset, causal_prefix=True)
+
+    def _add_rows(self, rows: Tensor, offset: int, *, causal_prefix: bool) -> None:
+        n = int(rows.shape[0])
         if n == 0:
             return
         rseg = self._col_seg[offset:offset + n]
-        keep = rseg >= 0
-        if not bool(keep.any()):
+        if rseg.numel() == 0:
             self._rows_seen += n
             return
-        rseg, rows_g = rseg[keep], rows_g[keep]
-        colred = self._col_sum_gpu(rows_g).float().cpu()
-        self.W.index_add_(0, rseg, colred)
+        colred = self._col_sum(rows.detach(), causal_prefix=causal_prefix)
+        if rseg.numel() != n:
+            raise IndexError("注意力行超出段范围")
+        size = colred.numel()
+        if self._defer_host and colred.is_cuda and size <= _MAX_DEFERRED_ELEMENTS:
+            if self._pending_elements + size > _MAX_DEFERRED_ELEMENTS:
+                self._flush_rows()
+            self._pending_rows.append((rseg, colred))
+            self._pending_elements += size
+        else:
+            self._flush_rows()
+            self.W.index_add_(0, rseg, colred.cpu())
         self._rows_seen += n
 
+    def _flush_rows(self) -> None:
+        if not self._pending_rows:
+            return
+        indices, parts = zip(*self._pending_rows)
+        if all(part.device == parts[0].device for part in parts):
+            combined = torch.cat(parts).cpu() if len(parts) > 1 else parts[0].cpu()
+            parts = combined.split([part.shape[0] for part in parts])
+        for index, part in zip(indices, parts):
+            self.W.index_add_(0, index, part.cpu())
+        self._pending_rows.clear()
+        self._pending_elements = 0
 
     def finalize(self, *, meta: Optional[Dict[str, Any]] = None) -> AttentionGraph:
-        W = self.W.clone()
-        spans = list(self.spans)
-        return graph_from_W(W, spans, self.cfg, meta=meta, T=self.T)
+        self._flush_rows()
+        return graph_from_W(self.W, self.spans, self.cfg, meta=meta, T=self.T)
 
 
 def apply_baseline_and_causal(W: Tensor, spans: Sequence[Span],
                               *, T: Optional[int] = None) -> Tensor:
     spans = validate_spans(spans, int(T) if T is not None else max(b for _a, b in spans))
-    W = W.float().clone()
     starts = torch.tensor([a for a, _b in spans], dtype=torch.float32)
     ends = torch.tensor([b for _a, b in spans], dtype=torch.float32)
-    W = W.masked_fill(starts.view(1, -1) >= ends.view(-1, 1), 0.0)
+    W = W.float().masked_fill(starts.view(1, -1) >= ends.view(-1, 1), 0.0)
     W.fill_diagonal_(0.0)
     return W
 
@@ -173,44 +186,41 @@ def graph_from_W(W: Tensor, spans: Sequence[Span],
     spans = validate_spans(spans, int(T) if T is not None else max(b for _a, b in spans))
     M = len(spans)
     W = apply_baseline_and_causal(W, spans, T=T)
+    M0 = int(W.shape[1])
 
     if float(cfg.pos_debias) > 0:
-        M0 = int(W.shape[1])
         _ar = torch.arange(M0)
         _dist = (_ar.view(-1, 1) - _ar.view(1, -1)).clamp_min(0)
         _prof_db = torch.zeros(M0)
         for _d in range(1, M0):
-            _idx = torch.arange(_d, M0)
-            if _idx.numel():
-                _prof_db[_d] = W[_idx, _idx - _d].mean()
+            _prof_db[_d] = W.diagonal(offset=-_d).contiguous().mean()
         _pos = _prof_db[_dist]
         W = (W - float(cfg.pos_debias) * _pos).clamp_min(0.0)
 
-    _W_raw = W.clone()
     _src_mat = W
 
     _k = int(cfg.out_degree)
-    M0 = int(W.shape[1])
     _kin = int(cfg.max_in_degree)
-    if M0 > 0:
-        _col_top = torch.topk(_src_mat, min(_kin, M0), dim=0).indices
-        _keepc = torch.zeros_like(_src_mat, dtype=torch.bool)
-        _keepc.scatter_(0, _col_top, True)
-        _src_mat = torch.where(_keepc, _src_mat, torch.zeros_like(_src_mat))
+    if _kin < 0 or (_k < M0 and _kin < M0):
+        _col_top = torch.topk(W, _kin, dim=0).indices
+        _discard = torch.ones_like(W, dtype=torch.bool)
+        _discard.scatter_(0, _col_top, False)
+        _src_mat = W.masked_fill(_discard, 0.0)
     if _k < M0:
-        _top = torch.topk(_src_mat, _k, dim=1).indices
-        _keep = torch.zeros_like(_src_mat, dtype=torch.bool)
-        _keep.scatter_(1, _top, True)
-        W = torch.where(_keep, W, torch.zeros_like(W))
+        # Rank by the column-filtered scores, then read the original weights
+        # in row-major order, including ties selected at the zero boundary.
+        cols = torch.topk(_src_mat, _k, dim=1).indices.sort(dim=1).values
+        selected = W.gather(1, cols)
+        row_ids, positions = torch.nonzero(selected, as_tuple=True)
+        col_ids = cols[row_ids, positions]
+        weights = selected[row_ids, positions]
+    else:
+        row_ids, col_ids = torch.nonzero(W, as_tuple=True)
+        weights = W[row_ids, col_ids]
 
-    rows: List[EdgeRow] = [[] for _ in range(M)]
     _cand: List[Tuple[float, int, int]] = []
-    _Wrows = W.tolist()
-    for _i, _j in torch.nonzero(W, as_tuple=False).tolist():
-        if _i == _j:
-            continue
-        _w2 = _Wrows[_i][_j]
-        if _w2 <= 0.0:
+    for _i, _j, _w2 in zip(row_ids.tolist(), col_ids.tolist(), weights.tolist()):
+        if _i == _j or _w2 <= 0.0:
             continue
         _cand.append((_w2, int(_j), int(_i)))
         _cand.append((_w2, int(_i), int(_j)))
@@ -224,7 +234,7 @@ def graph_from_W(W: Tensor, spans: Sequence[Span],
         _oc[_s3] = _oc.get(_s3, 0) + 1
         _ic[_d3] = _ic.get(_d3, 0) + 1
         _sel.append((_d3, _s3, _w3))
-    rows = [[] for _ in range(M)]
+    rows: List[EdgeRow] = [[] for _ in range(M)]
     for _d3, _s3, _w3 in _sel:
         rows[_d3].append((_s3, _w3))
 
@@ -236,12 +246,13 @@ def graph_from_W(W: Tensor, spans: Sequence[Span],
         merged.append(sorted(acc.items(), key=lambda kv: -kv[1]))
     if meta is None:
         meta = {}
+    pairs = [(dest, src) for dest, row in enumerate(merged) for src, _w in row]
     _raw_pairs: Dict[tuple, float] = {}
-    for _att, _row in enumerate(merged):
-        for _tgt, _w in _row:
-            _raw_pairs[(int(_att), int(_tgt))] = float(
-                max(_W_raw[int(_att), int(_tgt)].item(),
-                    _W_raw[int(_tgt), int(_att)].item()))
+    if pairs:
+        dest, src = torch.tensor(pairs, dtype=torch.long).unbind(1)
+        forward = W[dest, src].tolist()
+        reverse = W[src, dest].tolist()
+        _raw_pairs = {pair: max(a, b) for pair, a, b in zip(pairs, forward, reverse)}
 
     meta["raw_pairs"] = _raw_pairs
     return AttentionGraph(merged, spans, meta=meta)

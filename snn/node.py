@@ -204,11 +204,10 @@ class LateralState:
         if total == 0:
             z = torch.zeros(0, dtype=torch.long, device=self.device)
             return z, z, torch.zeros(0, dtype=self.values.dtype, device=self.device)
+        owner = torch.repeat_interleave(cnt, output_size=total)
         base = torch.cumsum(cnt, 0) - cnt
-        flat = torch.repeat_interleave(lo, cnt) + (
-            torch.arange(total, device=self.device) - torch.repeat_interleave(base, cnt)
-        )
-        return dest[flat], torch.repeat_interleave(frontier, cnt), vals[flat]
+        flat = (lo - base)[owner] + torch.arange(total, device=self.device)
+        return dest[flat], frontier[owner], vals[flat]
 
     def spread(
         self,
@@ -369,8 +368,7 @@ class LateralState:
             have = set(zip(self.index[0].tolist(), self.index[1].tolist()))
             seen = set()
             keep_new = []
-            for i in range(dest.numel()):
-                k = (int(src[i]), int(dest[i]))
+            for i, k in enumerate(zip(src.tolist(), dest.tolist())):
                 if k in have or k in seen:
                     skipped += 1
                     continue
@@ -625,6 +623,9 @@ class LateralState:
             return max(0.0, min(1.0, (us - ud) / us))
 
         fanin = self.fanin()
+        cap = int(max_per_dest)
+        # Each eligible destination has the same ordered source list.
+        sources = att[:cap] if cap > 0 else att
         per = float(gain) / float(len(att))
         dest: List[int] = []
         src: List[int] = []
@@ -632,42 +633,15 @@ class LateralState:
         for j in un:
             fj = float(fanin[int(j)]) if 0 <= int(j) < fanin.numel() else 0.0
             if fj <= 0.0:
-
                 continue
-            for i in att:
-                if int(i) == int(j):
-                    continue
-                dest.append(int(j))
-                src.append(int(i))
-                vals.append(-per * fj * _competition(int(j), int(i)))
+            scale = (-float(gain) * fj / float(len(sources))
+                     if cap > 0 else -per * fj)
+            for i in sources:
+                dest.append(j)
+                src.append(i)
+                vals.append(scale * _competition(j, i))
         if not dest:
             return 0
-
-        cap = int(max_per_dest)
-        if cap > 0:
-            order = {int(s): i for i, s in enumerate(att)}
-            by_dest: Dict[int, List[int]] = {}
-            for k, j in enumerate(dest):
-                by_dest.setdefault(int(j), []).append(k)
-            keep: List[int] = []
-            for _j, ks in by_dest.items():
-                ks.sort(key=lambda k: order.get(int(src[k]), 10 ** 9))
-                keep.extend(ks[:cap])
-            keep.sort()
-            dest = [dest[k] for k in keep]
-            src = [src[k] for k in keep]
-            vals = [vals[k] for k in keep]
-            if not dest:
-                return 0
-            kept_per_dest: Dict[int, int] = {}
-            for j in dest:
-                kept_per_dest[int(j)] = kept_per_dest.get(int(j), 0) + 1
-            vals = [
-                -float(gain) * (float(fanin[int(j)]) if 0 <= int(j) < fanin.numel() else 0.0)
-                / float(kept_per_dest[int(j)])
-                * _competition(int(j), int(i))
-                for j, i in zip(dest, src)
-            ]
         st = self.add_laterals(dest, src, vals, mode="add")
         return int(st.get("created", 0))
 

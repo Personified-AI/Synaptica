@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from inspect import signature
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import torch
 
 from .ann.attention_graph import AttentionGraph, AttentionGraphConfig
-from .ann.encoder import SynapticaEncoder, mean_pool
+from .ann.encoder import SynapticaEncoder
 from .ann.gen_attn_reward import GenAttnReward, GenAttnRewardConfig
 from .ann.llm.capture import capture_hidden_only
 from .ann.seq_match import SeqMatcher
@@ -290,17 +291,8 @@ class Synaptica:
         from .segmenter import BlockSegmenter
 
         seg = BlockSegmenter(int(self.cfg.segment_tokens))
-        embeddings = (
-            token_embeddings
-            if token_embeddings is not None
-            else torch.zeros(int(n_tokens), 1)
-        )
-        spans = [
-            (int(a), int(b))
-            for a, b in seg.segment(
-                embeddings, torch.ones(int(n_tokens)), is_final=True
-            )
-        ]
+        n_rows = n_tokens if token_embeddings is None else token_embeddings.shape[0]
+        spans = seg.spans_for_length(int(n_rows))
         if not spans:
             raise RuntimeError("分段器对非空块返回了空列表")
 
@@ -312,30 +304,20 @@ class Synaptica:
         return spans
 
     @torch.no_grad()
-    def _embed_block(self, ids: Sequence[int], spans: Sequence[Span]) -> Dict[str, Any]:
+    def _encode_block(self, ids: Sequence[int], spans: Sequence[Span]) -> torch.Tensor:
         tok = self.backend.embeddings_ids(list(ids))
         if tok.dim() != 2:
             raise ValueError(f"embeddings_ids 返回 {tuple(tok.shape)}，应为 (T, H)")
         tok = tok.to(self._device).float()
         if int(tok.shape[0]) != len(ids):
             raise ValueError(f"嵌入序列长度 {tok.shape[0]} 与 token 数 {len(ids)} 不一致")
-        seg_vecs: List[torch.Tensor] = []
-        seg_toks: List[torch.Tensor] = []
-        for a, b in spans:
-            piece = tok[a:b]
-            seg_toks.append(piece)
-            seg_vecs.append(mean_pool(piece.unsqueeze(0))[0])
-        vecs = (
-            torch.stack(seg_vecs, dim=0) if seg_vecs else torch.zeros(0, tok.shape[-1])
-        )
-
         cap = int(self.encoder.segment_tokens)
         pats_list: List[torch.Tensor] = []
         for i, (a, b) in enumerate(spans):
             n_tok = int(b) - int(a)
             if n_tok > cap:
                 raise ValueError(f"第 {i} 段有 {n_tok} 个 token，超过 segment_tokens={cap}")
-            p = self.encoder.encode_tokens(seg_toks[i])
+            p = self.encoder.encode_tokens(tok[a:b])
             pats_list.append(p.reshape(-1).float())
         pats = (
             torch.stack(pats_list, dim=0)
@@ -343,12 +325,7 @@ class Synaptica:
             else torch.zeros(0, int(self.encoder.num_neurons), device=self._device)
         )
         self._last_pattern_len = int(pats.shape[1]) if pats.numel() else 0
-        return {
-            "token_embeddings": tok,
-            "segment_vectors": vecs,
-            "segment_tokens": seg_toks,
-            "patterns": pats,
-        }
+        return pats
 
     def _ref_recall_block(
         self,
@@ -423,63 +400,41 @@ class Synaptica:
 
     def _tree_order(self, recalled, edges):
         S = {int(x) for x in recalled}
-        pmap = self._tree_parents(edges, S)
-        parent = dict(pmap)
+        parent = self._tree_parents(edges, S)
+        slots = sorted(S)
 
-        for start in sorted(S):
-            chain, x = [], start
-            while x in parent:
-                if x in chain:
-                    cyc = chain[chain.index(x):]
+        done = set()
+        for start in slots:
+            path, position = [], {}
+            x = start
+            while x in parent and x not in done:
+                if x in position:
+                    cyc = path[position[x]:]
                     cut = next((c for c in cyc if parent[c][1] == "q1"), None)
                     if cut is None:
                         cut = max(cyc)
                     del parent[cut]
                     break
-                chain.append(x)
+                position[x] = len(path)
+                path.append(x)
                 x = parent[x][0]
+            done.update(path)
 
-        depth_of: Dict[int, int] = {}
-
-        def _dep(x):
-            if x in depth_of:
-                return depth_of[x]
-            chain, y = [], x
-            while y in parent and y not in depth_of:
-                chain.append(y)
-                y = parent[y][0]
-            base = depth_of.get(y, 0)
-            for n in reversed(chain):
-                base += 1
-                depth_of[n] = base
-            depth_of.setdefault(x, base)
-            return depth_of[x]
-
-        for x in sorted(S):
-            _dep(x)
         children: Dict[int, List[int]] = {}
         roots: List[int] = []
-        for s_ in sorted(S):
-            if s_ in parent:
-                children.setdefault(parent[s_][0], []).append(s_)
+        for slot in slots:
+            if slot in parent:
+                children.setdefault(parent[slot][0], []).append(slot)
             else:
-                roots.append(s_)
-        order, seen = [], set()
-
-        def _walk(node, d):
-            if node in seen:
-                return
-            seen.add(node)
+                roots.append(slot)
+        order: List[int] = []
+        depth_of: Dict[int, int] = {}
+        stack = [(root, 0) for root in reversed(roots)]
+        while stack:
+            node, depth = stack.pop()
             order.append(node)
-            depth_of[node] = d
-            for c in sorted(children.get(node, [])):
-                _walk(c, d + 1)
-
-        for r_ in roots:
-            _walk(r_, depth_of.get(r_, 0))
-        for s_ in sorted(S):
-            if s_ not in seen:
-                _walk(s_, depth_of.get(s_, 0))
+            depth_of[node] = depth
+            stack.extend((child, depth + 1) for child in reversed(children.get(node, ())))
         return order, depth_of
 
     def _tree_merge_adjacent(self, order, depth_of, parent):
@@ -580,18 +535,52 @@ class Synaptica:
             h = capture_hidden_only(self.backend, ids_t, int(self.layer))
             return h, None
 
+        capture = self.backend.truncated_hidden_attn
+        try:
+            supports_legacy_capture = "chunked" in signature(capture).parameters
+        except (TypeError, ValueError):
+            supports_legacy_capture = False
+
+        _k = int(self.cfg.graph_out_degree)
         cfg = AttentionGraphConfig(
-            pos_debias=float(self.cfg.graph_pos_debias),
-            out_degree=int(self.cfg.graph_out_degree),
             max_in_degree=int(self.cfg.graph_max_in_degree),
+            pos_debias=float(self.cfg.graph_pos_debias),
+            out_degree=_k,
         )
-        out = self.backend.truncated_hidden_attn(
+        capture_options = {"row_block": int(self.cfg.attn_block)}
+        if supports_legacy_capture:
+            try:
+                from src.ann.attention_graph import AttentionGraphConfig as LegacyGraphConfig
+            except ModuleNotFoundError as exc:
+                if exc.name not in {"src", "src.ann", "src.ann.attention_graph"}:
+                    raise
+                capture_options = {"chunked": True, **capture_options}
+            else:
+                _mm = max(1, len(spans))
+                cfg = LegacyGraphConfig(
+                    direction="causal",
+                    drop_self_edges=True,
+                    attn_layer=int(self.layer),
+                    head_reduce="mean",
+                    aggregate="tokensum",
+                    symmetrize=True,
+                    max_in_degree=cfg.max_in_degree,
+                    pos_debias=cfg.pos_debias,
+                    threshold_mode="topk" if _k > 0 else "rel",
+                    out_degree=_k,
+                    quantile=(0.0 if (_k <= 0 or _mm <= 1) else
+                              min(1.0, max(0.0, 1.0 - min(_k, _mm - 1) / float(_mm)))),
+                    chunked=True,
+                    chunk_block=capture_options["row_block"],
+                )
+                capture_options = {"chunked": True}
+        out = capture(
             ids_t,
             int(self.layer),
             attention_mask=None,
             spans=list(spans),
             attn_cfg=cfg,
-            row_block=int(self.cfg.attn_block),
+            **capture_options,
         )
         if not isinstance(out, (tuple, list)) or len(out) < 2:
             raise RuntimeError(f"truncated_hidden_attn 应返回 (隐状态, 段级图)，收到 {type(out).__name__}")
@@ -722,7 +711,8 @@ class Synaptica:
             return
 
         if attended:
-            att_local = [s for s in b_slots if int(s) in set(attended)]
+            attended_set = set(attended)
+            att_local = [s for s in b_slots if s in attended_set]
             d_b, s_b = [], []
             for q_slot in b_slots:
                 for ref_slot in att_local:
@@ -796,8 +786,7 @@ class Synaptica:
         covered = ids[: n_full * seg]
 
         spans = self._segment_spans(len(covered))
-        emb = self._embed_block(covered, spans)
-        pats = emb["patterns"]
+        pats = self._encode_block(covered, spans)
         if int(pats.shape[1]) != int(self.memory.input_size):
             raise RuntimeError(
                 f"生成段模式长度 {int(pats.shape[1])} 与 input_size "
@@ -874,13 +863,9 @@ class Synaptica:
         n_pad_tail = 0
         if leftover:
             pad_id = self.backend.pad_token_id
-            n_pad_tail = (self.cfg.segment_tokens - len(leftover)
-                          % self.cfg.segment_tokens) % self.cfg.segment_tokens
+            step = int(self.cfg.segment_tokens)
+            n_pad_tail = -len(leftover) % step
             tail = list(leftover) + [int(pad_id)] * n_pad_tail
-
-            step = min(int(self.cfg.block_tokens), int(self.cfg.segment_tokens))
-            step = max(step, int(self.cfg.segment_tokens))
-            step = (step // int(self.cfg.segment_tokens)) * int(self.cfg.segment_tokens)
             blocks = list(blocks) + [
                 tail[i:i + step] for i in range(0, len(tail), step)
             ]
@@ -935,28 +920,16 @@ class Synaptica:
         S = max(1, int(self.cfg.segment_tokens))
         n = len(ids)
 
-        size = (min(W, S) if W < S else (W // S) * S)
-
-        seg_aligns = (size % S == 0)
-        if not seg_aligns and W >= S:
-
-            raise ValueError(
-                f"block_tokens={W} 与 segment_tokens={S} 的组合得到块大小 {size}；"
-                f"块大小必须是段长的整数倍，或小于段长"
-            )
-        out: List[List[int]] = []
-        pos = 0
-        while n - pos >= size:
-            out.append(list(ids[pos : pos + size]))
-            pos += size
-        rest = list(ids[pos:])
+        size = W if W < S else W - W % S
+        full_end = n - n % size
+        out = [list(ids[pos:pos + size]) for pos in range(0, full_end, size)]
+        rest = list(ids[full_end:])
 
         if rest and S < size:
             m = (len(rest) // S) * S
             if m > 0:
                 out.append(rest[:m])
                 rest = rest[m:]
-                pos += m
         return out, rest
 
     def _run_block(
@@ -971,7 +944,7 @@ class Synaptica:
         blk = list(blk)
 
         spans = self._segment_spans(len(blk))
-        emb = self._embed_block(blk, spans)
+        patterns = self._encode_block(blk, spans)
         r.spans = list(spans)
 
         prior_slots = self.memory.stored_slots()
@@ -997,7 +970,7 @@ class Synaptica:
                     int(sum(1 for _v in blk[_a:_b] if int(_v) != int(_pid)))
                     if _pid is not None else None)
                 spots.append({
-                    "tokens": emb["patterns"][i].reshape(-1, k),
+                    "tokens": patterns[i].reshape(-1, k),
                     "n_valid": _nv,
                 })
 
@@ -1040,12 +1013,12 @@ class Synaptica:
                     self.memory.store(
                         tuple(int(x) for x in blk[a:b]),
                         None,
-                        pattern=emb["patterns"][i],
+                        pattern=patterns[i],
                     )
                 )
             )
         self.memory.remember_slot_patterns(
-            [emb["patterns"][i] for i in range(len(spans))], new_slots
+            [patterns[i] for i in range(len(spans))], new_slots
         )
         r.write_stats = [
             WriteStats(

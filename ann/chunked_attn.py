@@ -9,6 +9,7 @@ import torch
 
 _PREFIX = "synaptica_chunked"
 _counter = itertools.count()
+_MISSING = object()
 
 def _repeat_kv(x: torch.Tensor, n: int) -> torch.Tensor:
     if n == 1:
@@ -22,30 +23,74 @@ def _head_reduce(x: torch.Tensor) -> torch.Tensor:
 
 def _chunked_aggregate(module, query, key, value, attention_mask, scaling, dropout,
                        aggregator, block: int):
+    batch, heads, n_rows, head_dim = query.shape
     groups = max(1, int(query.shape[1]) // int(key.shape[1]))
-    key_r = _repeat_kv(key, groups)
-    val_r = _repeat_kv(value, groups)
-    n_rows = int(query.shape[2])
-    out = torch.empty_like(query)
+    out = torch.empty_like(query.transpose(1, 2), memory_format=torch.contiguous_format)
     block = max(1, int(block))
-    rows = torch.arange(n_rows, device=query.device)
+    # Dense matmul propagates NaNs from zero times a non-finite value, even
+    # at causally masked positions. Keep that path for such inputs.
+    prefix_only = (attention_mask is None and block < n_rows
+                   and key.shape[2] == value.shape[2] == n_rows
+                   and bool(torch.isfinite(value).all()))
+    kv_heads = key.shape[1]
+    grouped = (prefix_only and groups > 1 and heads == kv_heads * groups
+               and value.shape[1] == kv_heads and query.shape[0] == key.shape[0] == value.shape[0])
+    if not grouped:
+        key = _repeat_kv(key, groups)
+        value = _repeat_kv(value, groups)
+    if prefix_only:
+        block_size = min(block, n_rows)
+        future = torch.ones((block_size, block_size), dtype=torch.bool,
+                            device=query.device).triu_(1)
+    else:
+        rows = torch.arange(n_rows, device=query.device)
+    add_prefix = getattr(aggregator, "add_causal_rows", None)
+    first_row = getattr(aggregator, "first_attention_row", 0)
     for start in range(0, n_rows, block):
         end = min(start + block, n_rows)
-        scores = torch.matmul(query[:, :, start:end], key_r.transpose(-1, -2)) * scaling
-
-        keep = rows.view(1, -1) <= rows[start:end].view(-1, 1)
-        scores = scores.masked_fill(~keep, float("-inf"))
-        if attention_mask is not None:
-            scores = scores + attention_mask[:, :, start:end, :]
+        q = query[:, :, start:end]
+        if prefix_only:
+            size = end - start
+            if grouped:
+                q = q.reshape(batch, kv_heads, groups * size, head_dim)
+            scores = torch.matmul(q, key[:, :, :end].transpose(-1, -2))
+            if grouped:
+                scores = scores.view(batch, heads, size, end)
+            scores.mul_(scaling)
+            scores[..., start:end].masked_fill_(future[:size, :size], float("-inf"))
+            v = value[:, :, :end]
+        else:
+            scores = torch.matmul(q, key.transpose(-1, -2)) * scaling
+            future_rows = rows.view(1, -1) > rows[start:end].view(-1, 1)
+            scores.masked_fill_(future_rows, float("-inf"))
+            if attention_mask is not None:
+                scores = scores + attention_mask[:, :, start:end, :]
+            v = value
 
         probs = torch.softmax(scores, dim=-1)
+        del scores
 
-        _rows = _head_reduce(probs[0])
-        aggregator.add_rows(_rows, start)
-        del _rows
-        out[:, :, start:end] = torch.matmul(probs, val_r)
-        del scores, probs
-    return out.transpose(1, 2).contiguous(), None
+        offset = max(start, first_row)
+        if offset < end:
+            reduced = _head_reduce(probs[0, :, offset - start:])
+            if prefix_only and callable(add_prefix):
+                add_prefix(reduced, offset)
+            else:
+                if prefix_only and end < n_rows:
+                    # Masked probabilities are zero, or NaN when a whole
+                    # softmax row is NaN.
+                    tail = (reduced[:, :1] * 0).expand(-1, n_rows - end)
+                    reduced = torch.cat((reduced, tail), dim=1)
+                aggregator.add_rows(reduced, offset)
+            del reduced
+        if grouped:
+            probs = probs.view(batch, kv_heads, groups * size, end)
+        projected = torch.matmul(probs, v)
+        if grouped:
+            projected = projected.view(batch, heads, size, value.shape[-1])
+        out[:, start:end] = projected.transpose(1, 2)
+        del probs
+    return out, None
 
 def _module_layer_idx(module: Any) -> int:
     direct = getattr(module, "layer_idx", None)
@@ -60,15 +105,17 @@ def _module_layer_idx(module: Any) -> int:
 
 def _make_forward(aggregator: Any, layer_idx: int, block: int,
                   layers: Any = None, aggregators: Any = None) -> Callable:
+    from .fast_attn import expand_kv_sdpa
+
     _tgt = {int(x) for x in layers} if layers else {int(layer_idx)}
     _aggs = {int(k): v for k, v in (aggregators or {}).items()}
     def _forward(module, query, key, value, attention_mask, scaling,
                  dropout: float = 0.0, **kwargs):
-        if _module_layer_idx(module) not in _tgt:
-            from .fast_attn import expand_kv_sdpa
+        index = _module_layer_idx(module)
+        if index not in _tgt:
             return expand_kv_sdpa(module, query, key, value, attention_mask, scaling,
                                   dropout=dropout, **kwargs)
-        _agg = _aggs.get(_module_layer_idx(module), aggregator)
+        _agg = _aggs.get(index, aggregator)
         return _chunked_aggregate(module, query, key, value, attention_mask, scaling,
                                   dropout, _agg, block)
     return _forward
@@ -77,12 +124,6 @@ def _make_forward(aggregator: Any, layer_idx: int, block: int,
 def chunked_attention(config: Any, layer_idx: int, aggregator: Any, *,
                       block: int = 512, layers: Any = None,
                       aggregators: Any = None):
-    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-
-    name = f"{_PREFIX}_{next(_counter)}"
-    ALL_ATTENTION_FUNCTIONS.register(
-        name, _make_forward(aggregator, layer_idx, block, layers, aggregators))
-
     def _model_level_config() -> Any:
         for attr in ("model", "text_model"):
             inner = getattr(config, attr, None)
@@ -97,31 +138,9 @@ def chunked_attention(config: Any, layer_idx: int, aggregator: Any, *,
             pass
         return None
 
-    others = []
-    mc = _model_level_config()
-    if mc is not None and mc is not config:
-        others.append(mc)
-
-    olds = [(config, getattr(config, "_attn_implementation", None))]
-    for c in others:
-        olds.append((c, getattr(c, "_attn_implementation", None)))
-    for c, _old in olds:
-        c._attn_implementation = name
-    try:
+    with chunked_attention_multi((config, _model_level_config()), layer_idx, aggregator,
+                                 block=block, layers=layers, aggregators=aggregators):
         yield
-    finally:
-        for c, old in olds:
-            if old is None:
-                try:
-                    delattr(c, "_attn_implementation")
-                except Exception:
-                    pass
-            else:
-                c._attn_implementation = old
-        try:
-            ALL_ATTENTION_FUNCTIONS.pop(name, None)
-        except Exception:
-            pass
 
 @contextmanager
 def chunked_attention_multi(configs, layer_idx: int, aggregator: Any, *,
@@ -134,23 +153,25 @@ def chunked_attention_multi(configs, layer_idx: int, aggregator: Any, *,
     if not cs:
         raise ValueError("chunked_attention_multi 需要至少一份 config")
     name = f"{_PREFIX}_{next(_counter)}"
+    old_values = [getattr(c, "_attn_implementation", _MISSING) for c in cs]
     ALL_ATTENTION_FUNCTIONS.register(
         name, _make_forward(aggregator, layer_idx, block, layers, aggregators))
-    olds = [(c, getattr(c, "_attn_implementation", None)) for c in cs]
-    for c, _old in olds:
-        c._attn_implementation = name
+    changed = 0
     try:
+        for c in cs:
+            c._attn_implementation = name
+            changed += 1
         yield
     finally:
-        for c, old in olds:
-            if old is None:
-                try:
-                    delattr(c, "_attn_implementation")
-                except Exception:
-                    pass
-            else:
-                c._attn_implementation = old
         try:
-            ALL_ATTENTION_FUNCTIONS.pop(name, None)
-        except Exception:
-            pass
+            for c, old in zip(cs[:changed], old_values):
+                if old is _MISSING:
+                    del c._attn_implementation
+                else:
+                    c._attn_implementation = old
+        finally:
+            # Transformers registers globally while MutableMapping.pop
+            # only removes local overrides.
+            registered = getattr(ALL_ATTENTION_FUNCTIONS, "_global_mapping",
+                                 ALL_ATTENTION_FUNCTIONS)
+            registered.pop(name, None)
