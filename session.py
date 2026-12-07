@@ -22,7 +22,7 @@ __all__ = [
     "RunResult",
 ]
 
-_TREE_STAGE_RANK = {"carrier": 1, "q1": 0}
+_TREE_STAGE_RANK = {"carrier": 1, "q1": 0, "neighbor": -1}
 
 @dataclass
 class SynapticaConfig:
@@ -51,17 +51,32 @@ class SynapticaConfig:
 
     graph_max_in_degree: int = 4
 
+    graph_causal: bool = True
+
+    graph_sym_debias: bool = False
+
+    graph_mutual_boost: float = 0.0
+
+    unbiased: bool = False
+
+    skip_qa_forward: bool = True
+
     graph_gate_keep: float = 0.5
 
     ref_anchor_k: int = 5
 
     recall_per_carrier_k: int = 1
 
+    recall_neighbor_radius: int = 0
+
     gen_max_new_tokens: int = 512
 
     device: str = "cpu"
 
     def __post_init__(self) -> None:
+        if bool(self.unbiased):
+            self.graph_pos_debias = 0.0
+            self.graph_causal = False
         if int(self.block_tokens) <= 0:
             raise ValueError("block_tokens 必须是正整数")
         if int(self.segment_tokens) <= 0:
@@ -74,6 +89,10 @@ class SynapticaConfig:
             raise ValueError(f"graph_gate_keep 必须在 (0, 1]，收到 {self.graph_gate_keep}")
         if not 0.0 <= float(self.graph_pos_debias) <= 1.0:
             raise ValueError(f"graph_pos_debias 必须在 [0, 1]，收到 {self.graph_pos_debias}")
+        if float(self.graph_mutual_boost) < 0.0:
+            raise ValueError(f"graph_mutual_boost 不能为负，收到 {self.graph_mutual_boost}")
+        if int(self.recall_neighbor_radius) < 0:
+            raise ValueError(f"recall_neighbor_radius 不能为负，收到 {self.recall_neighbor_radius}")
 
 @dataclass
 class BlockResult:
@@ -162,6 +181,7 @@ class Synaptica:
         backend: Any,
         cfg: Optional[SynapticaConfig] = None,
         seed: int = 0,
+        encoder: Optional[SynapticaEncoder] = None,
     ) -> None:
         self.cfg = cfg or SynapticaConfig()
         self.memory = memory
@@ -189,7 +209,7 @@ class Synaptica:
             ),
         )
 
-        self.encoder = SynapticaEncoder(
+        self.encoder = encoder if encoder is not None else SynapticaEncoder(
             hidden_size=int(self.cfg.code_dim),
             num_neurons=int(self.cfg.num_neurons),
             segment_tokens=int(self.cfg.segment_tokens),
@@ -229,6 +249,16 @@ class Synaptica:
     def save(self, path: str) -> int:
         fp = type(self.encoder).config_fingerprint_from(self.encoder.config_dict())
         return int(self.memory.save(str(path), encoder=fp))
+
+    def compact(self, path: Optional[str] = None) -> Dict[str, int]:
+        fp = type(self.encoder).config_fingerprint_from(self.encoder.config_dict())
+        return self.memory.compact(path=path, encoder=fp)
+
+    def close(self) -> None:
+        self.memory.close()
+
+    def ram_bytes(self) -> int:
+        return int(self.memory.ram_bytes())
 
     def load_state_dict(self, state: Dict[str, Any]) -> "Synaptica":
         enc_state = state["encoder"]
@@ -377,6 +407,29 @@ class Synaptica:
                 scored[int(slot)] = max(scored.get(int(slot), float("-inf")), float(sc))
             for slot in res.get("recalled") or []:
                 scored.setdefault(int(slot), 0.0)
+
+        nb_rad = int(getattr(self.cfg, "recall_neighbor_radius", 0))
+        if nb_rad > 0 and scored:
+            base_slots = sorted(scored)
+            nb_edges: List[List[Any]] = []
+            ub = int(slot_upper_bound) if slot_upper_bound is not None else None
+            for s in base_slots:
+                for off in range(-nb_rad, nb_rad + 1):
+                    if off == 0:
+                        continue
+                    nb = int(s) + off
+                    if nb in scored or nb not in _prior_set:
+                        continue
+                    if ub is not None and nb >= ub:
+                        continue
+                    scored[nb] = 0.0
+                    nb_edges.append([int(s), int(nb), 0.0, "neighbor"])
+            if nb_edges:
+                if not details:
+                    details.append({"audit": {"traversed_edges": nb_edges}})
+                else:
+                    audit = details[-1].setdefault("audit", {})
+                    audit.setdefault("traversed_edges", []).extend(nb_edges)
         return sorted(scored), n_q, details
 
     @torch.no_grad()
@@ -453,12 +506,14 @@ class Synaptica:
             for x in run[1:]:
                 px = parent.get(x)
                 prev = cur[-1]
-                same_parent = (px is not None and parent.get(prev) is not None
-                               and px == parent.get(prev))
+                pprev = parent.get(prev)
+                same_parent = (px is not None and pprev is not None
+                               and px == pprev)
                 parent_child = ((px is not None and px == prev)
-                                or (parent.get(prev) is not None
-                                    and parent.get(prev) == x))
-                if same_parent or parent_child:
+                                or (pprev is not None and pprev == x))
+                neighbor_link = ((px is not None and px == (prev, "neighbor"))
+                                 or (pprev is not None and pprev == (x, "neighbor")))
+                if same_parent or parent_child or neighbor_link:
                     cur.append(x)
                 else:
                     groups.append(cur)
@@ -546,9 +601,17 @@ class Synaptica:
             max_in_degree=int(self.cfg.graph_max_in_degree),
             pos_debias=float(self.cfg.graph_pos_debias),
             out_degree=_k,
+            causal=bool(self.cfg.graph_causal),
+            sym_debias=bool(self.cfg.graph_sym_debias),
+            mutual_boost=float(self.cfg.graph_mutual_boost),
         )
         capture_options = {"row_block": int(self.cfg.attn_block)}
-        if supports_legacy_capture:
+        if (
+            supports_legacy_capture
+            and bool(self.cfg.graph_causal)
+            and not bool(self.cfg.graph_sym_debias)
+            and float(self.cfg.graph_mutual_boost) == 0.0
+        ):
             try:
                 from src.ann.attention_graph import AttentionGraphConfig as LegacyGraphConfig
             except ModuleNotFoundError as exc:
@@ -1000,10 +1063,12 @@ class Synaptica:
         _blk_spans = [(int(a) + p, int(b) + p) for (a, b) in spans]
         spans_eff = _pre_spans + _blk_spans
 
-        h, graph = self._forward(
-            ids2, spans_eff, capture_attention=bool(not is_qa_block),
-        )
-        r.forward_count = 1
+        graph: Optional[AttentionGraph] = None
+        if not (is_qa_block and bool(self.cfg.skip_qa_forward)):
+            _h, graph = self._forward(
+                ids2, spans_eff, capture_attention=bool(not is_qa_block),
+            )
+            r.forward_count = 1
 
         self.memory.ensure_slots(int(self.memory.num_slots) + len(spans))
         new_slots: List[int] = []

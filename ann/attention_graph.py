@@ -16,6 +16,9 @@ class AttentionGraphConfig:
     pos_debias: float = 1.0
     out_degree: int = 3
     max_in_degree: int = 4
+    causal: bool = True
+    sym_debias: bool = False
+    mutual_boost: float = 0.0
 
 
 class AttentionGraph:
@@ -169,8 +172,13 @@ class SegmentAggregator:
 
 
 def apply_baseline_and_causal(W: Tensor, spans: Sequence[Span],
-                              *, T: Optional[int] = None) -> Tensor:
+                              *, T: Optional[int] = None,
+                              causal: bool = True) -> Tensor:
     spans = validate_spans(spans, int(T) if T is not None else max(b for _a, b in spans))
+    if not causal:
+        W = W.float().clone()
+        W.fill_diagonal_(0.0)
+        return W
     starts = torch.tensor([a for a, _b in spans], dtype=torch.float32)
     ends = torch.tensor([b for _a, b in spans], dtype=torch.float32)
     W = W.float().masked_fill(starts.view(1, -1) >= ends.view(-1, 1), 0.0)
@@ -185,18 +193,34 @@ def graph_from_W(W: Tensor, spans: Sequence[Span],
     cfg = cfg or AttentionGraphConfig()
     spans = validate_spans(spans, int(T) if T is not None else max(b for _a, b in spans))
     M = len(spans)
-    W = apply_baseline_and_causal(W, spans, T=T)
+    is_causal = bool(getattr(cfg, "causal", True))
+    W = apply_baseline_and_causal(W, spans, T=T, causal=is_causal)
     M0 = int(W.shape[1])
 
-    if float(cfg.pos_debias) > 0:
-        _ar = torch.arange(M0)
-        _dist = (_ar.view(-1, 1) - _ar.view(1, -1)).clamp_min(0)
-        _prof_db = torch.zeros(M0)
-        for _d in range(1, M0):
-            _prof_db[_d] = W.diagonal(offset=-_d).contiguous().mean()
-        _pos = _prof_db[_dist]
-        W = (W - float(cfg.pos_debias) * _pos).clamp_min(0.0)
+    if not is_causal and float(getattr(cfg, "mutual_boost", 0.0)) > 0.0 and M0 > 1:
+        W = W + float(cfg.mutual_boost) * torch.sqrt((W * W.t()).clamp_min(0.0))
+        W.fill_diagonal_(0.0)
 
+    if float(cfg.pos_debias) > 0 and M0 > 1:
+        _ar = torch.arange(M0)
+        if not is_causal or bool(getattr(cfg, "sym_debias", False)):
+            _dist = (_ar.view(-1, 1) - _ar.view(1, -1)).abs()
+            _prof_db = torch.zeros(M0)
+            for _d in range(1, M0):
+                _mask_d = _dist == _d
+                if bool(_mask_d.any()):
+                    _prof_db[_d] = W[_mask_d].mean()
+            W = (W - float(cfg.pos_debias) * _prof_db[_dist]).clamp_min(0.0)
+            W.fill_diagonal_(0.0)
+        else:
+            _dist = (_ar.view(-1, 1) - _ar.view(1, -1)).clamp_min(0)
+            _prof_db = torch.zeros(M0)
+            for _d in range(1, M0):
+                _prof_db[_d] = W.diagonal(offset=-_d).contiguous().mean()
+            _pos = _prof_db[_dist]
+            W = (W - float(cfg.pos_debias) * _pos).clamp_min(0.0)
+
+    _W_base = W if is_causal else W.clone()
     _src_mat = W
 
     _k = int(cfg.out_degree)
@@ -219,11 +243,17 @@ def graph_from_W(W: Tensor, spans: Sequence[Span],
         weights = W[row_ids, col_ids]
 
     _cand: List[Tuple[float, int, int]] = []
-    for _i, _j, _w2 in zip(row_ids.tolist(), col_ids.tolist(), weights.tolist()):
-        if _i == _j or _w2 <= 0.0:
-            continue
-        _cand.append((_w2, int(_j), int(_i)))
-        _cand.append((_w2, int(_i), int(_j)))
+    if is_causal:
+        for _i, _j, _w2 in zip(row_ids.tolist(), col_ids.tolist(), weights.tolist()):
+            if _i == _j or _w2 <= 0.0:
+                continue
+            _cand.append((_w2, int(_j), int(_i)))
+            _cand.append((_w2, int(_i), int(_j)))
+    else:
+        for _i, _j, _w2 in zip(row_ids.tolist(), col_ids.tolist(), weights.tolist()):
+            if _i == _j or _w2 <= 0.0:
+                continue
+            _cand.append((_w2, int(_i), int(_j)))
     _oc: Dict[int, int] = {}
     _ic: Dict[int, int] = {}
     _sel: List[Tuple[int, int, float]] = []
@@ -250,9 +280,13 @@ def graph_from_W(W: Tensor, spans: Sequence[Span],
     _raw_pairs: Dict[tuple, float] = {}
     if pairs:
         dest, src = torch.tensor(pairs, dtype=torch.long).unbind(1)
-        forward = W[dest, src].tolist()
-        reverse = W[src, dest].tolist()
-        _raw_pairs = {pair: max(a, b) for pair, a, b in zip(pairs, forward, reverse)}
+        if is_causal:
+            forward = _W_base[dest, src].tolist()
+            reverse = _W_base[src, dest].tolist()
+            _raw_pairs = {pair: max(a, b) for pair, a, b in zip(pairs, forward, reverse)}
+        else:
+            direct = _W_base[dest, src].tolist()
+            _raw_pairs = {pair: float(a) for pair, a in zip(pairs, direct)}
 
     meta["raw_pairs"] = _raw_pairs
     return AttentionGraph(merged, spans, meta=meta)

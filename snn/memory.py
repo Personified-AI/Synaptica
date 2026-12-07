@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from ..ann.seq_match import SeqMatcher
+from ..ann.seq_match import SeqMatcher, kadane_rows, len_gate
 from .node import LateralConfig, LateralState, SynapticaNode
 from .store import SegmentStore, as_token_ids
 
@@ -168,6 +168,16 @@ class SynapticaMemory:
 
         self._c_pool_aux: Dict[Any, Tuple[List[Any], List[Any], set]] = {}
 
+        self._slot_cursor: int = 0
+        self._slab_cap: int = 0
+        self._slab_packed_bytes: int = 0
+        self._slab_seg_tokens: int = 0
+        self._slab_packed: np.ndarray = np.empty((0, 0), dtype=np.uint8)
+        self._slab_scale: np.ndarray = np.empty((0,), dtype=np.float32)
+        self._slab_valid: np.ndarray = np.empty((0, 0), dtype=np.bool_)
+        self._slab_gb: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._slab_ready: np.ndarray = np.empty((0,), dtype=np.bool_)
+
         if path is not None:
             self._open_file(str(path))
 
@@ -183,6 +193,16 @@ class SynapticaMemory:
             self.token_dim = int(meta.get("token_dim", 0))
             self.pattern_len = int(meta.get("pattern_len", 0))
             self._token_dims = int(meta.get("token_dims", 0))
+            if meta.get("attn_u_b64"):
+                import base64
+                import zlib
+
+                raw_au = zlib.decompress(base64.b64decode(meta["attn_u_b64"]))
+                self.attn_u = torch.from_numpy(
+                    np.frombuffer(raw_au, dtype=np.float32).copy()
+                ).to(self.node.mem.device)
+        self._slot_cursor = 0
+        self._slab_cap = 0
         n = int(mf.num_slots)
         if n > 0:
             self.ensure_slots(n)
@@ -246,7 +266,7 @@ class SynapticaMemory:
         epos = (pos_i[0], pos_i[1], pos_v)
         eneg = (neg_i[0], neg_i[1], neg_v)
         mem = self.node.mem.detach().cpu().float().numpy()
-        out_meta = {
+        out_meta: Dict[str, Any] = {
             "input_size": int(self.input_size),
             "embedding_dim": int(self.embedding_dim),
             "token_dim": int(self.token_dim),
@@ -254,9 +274,136 @@ class SynapticaMemory:
             "token_dims": int(self._token_dims),
             "encoder": str(meta.get("encoder", "")),
         }
+        au = getattr(self, "attn_u", None)
+        if au is not None and int(au.numel()) > 0:
+            import base64
+            import zlib
+
+            au_np = au.detach().to("cpu", torch.float32).numpy().astype(np.float32, copy=False)
+            out_meta["attn_u_b64"] = base64.b64encode(
+                zlib.compress(au_np.tobytes(), level=1)
+            ).decode("ascii")
         self.file.save(out_meta, epos, eneg, mem)
         self._bump()
         return int(self.file.seq)
+
+    def close(self) -> None:
+        if self.file is not None:
+            try:
+                self.file.close()
+            finally:
+                self.file = None
+
+    def ram_bytes(self) -> int:
+        total = 0
+        if int(getattr(self, "_slab_cap", 0)) > 0:
+            cap = int(self._slab_cap)
+            pb = int(getattr(self, "_slab_packed_bytes", 1024))
+            st = int(getattr(self, "_slab_seg_tokens", 64))
+            total += cap * (pb + 4 + st + st * 4 + 1)
+        for arr in self.payloads.values():
+            total += len(arr) * 4
+        for lst in self._file_ids.values():
+            total += len(lst) * 8
+        total += len(self._file_pending) * 1024
+        lat = self.node.lateral
+        if lat is not None:
+            total += int(lat.index.numel()) * 8 + int(lat.values.numel()) * 4
+            total += int(lat.neg_index.numel()) * 8 + int(lat.neg_values.numel()) * 4
+            if getattr(lat, "_csr_cache", None) is not None:
+                indptr, dest, vals = lat._csr_cache
+                total += int(indptr.numel() + dest.numel()) * 8 + int(vals.numel()) * 4
+        return int(total)
+
+    def compact(self, path: Optional[str] = None, **meta: Any) -> Dict[str, int]:
+        from .memfile import MemoryFile
+
+        target = str(path) if path is not None else (
+            str(self.file.path) if self.file is not None else str(self._file_path or "")
+        )
+        if not target:
+            raise RuntimeError("未配置文件：构造时传 path，或调用 compact(path=...)")
+        enc_fp = str(meta.get("encoder", "") or self.encoder_fp or "")
+        before_bytes = os.path.getsize(target) if os.path.isfile(target) else 0
+
+        if self._file_pending or self.file is None:
+            self.save(target, encoder=enc_fp)
+
+        slots = sorted(int(s) for s in self.stored_slots())
+        tmp_path = target + ".compact.tmp"
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+        fresh = MemoryFile.create(tmp_path)
+        try:
+            for sid in slots:
+                ids = self.segment_token_ids(sid) or []
+                if not ids:
+                    continue
+                bmp: Optional[bytes] = self._file_pending.get(sid)
+                if bmp is None and self.file is not None:
+                    raw_b = self.file.bitmap(sid)
+                    if raw_b is not None:
+                        bmp = bytes(raw_b)
+                    del raw_b
+                if bmp is None:
+                    pat = self._cached_pattern(sid)
+                    if pat is not None:
+                        bmp = bytes(self._pack_pattern_bitmap(pat))
+                if bmp is not None:
+                    fresh.append_segment(sid, [int(x) for x in ids], bmp)
+                del bmp
+
+            lat = self.node.lateral
+            if lat is None:
+                pos_i = torch.zeros(2, 0, dtype=torch.long)
+                pos_v = torch.zeros(0)
+                neg_i = torch.zeros(2, 0, dtype=torch.long)
+                neg_v = torch.zeros(0)
+            else:
+                pos_i = lat.index.detach().cpu().long()
+                pos_v = lat.values.detach().cpu().float()
+                neg_i = lat.neg_index.detach().cpu().long()
+                neg_v = lat.neg_values.detach().cpu().float()
+            epos = (pos_i[0], pos_i[1], pos_v)
+            eneg = (neg_i[0], neg_i[1], neg_v)
+            mem = self.node.mem.detach().cpu().float().numpy()
+            out_meta: Dict[str, Any] = {
+                "input_size": int(self.input_size),
+                "embedding_dim": int(self.embedding_dim),
+                "token_dim": int(self.token_dim),
+                "pattern_len": int(self.pattern_len),
+                "token_dims": int(self._token_dims),
+                "encoder": enc_fp,
+            }
+            au = getattr(self, "attn_u", None)
+            if au is not None and int(au.numel()) > 0:
+                import base64
+                import zlib
+
+                au_np = au.detach().to("cpu", torch.float32).numpy().astype(np.float32, copy=False)
+                out_meta["attn_u_b64"] = base64.b64encode(
+                    zlib.compress(au_np.tobytes(), level=1)
+                ).decode("ascii")
+            fresh.save(out_meta, epos, eneg, mem)
+        finally:
+            fresh.close()
+
+        if self.file is not None:
+            self.file.close()
+            self.file = None
+        os.replace(tmp_path, target)
+        self._file_path = target
+        self.file = MemoryFile.open(target)
+        self._file_pending.clear()
+        self._file_ids.clear()
+        self._bump()
+        after_bytes = os.path.getsize(target) if os.path.isfile(target) else 0
+        return {
+            "before_bytes": int(before_bytes),
+            "after_bytes": int(after_bytes),
+            "saved_bytes": max(0, int(before_bytes) - int(after_bytes)),
+        }
 
     def _bump(self) -> int:
         self._state_version = int(self._state_version) + 1
@@ -434,7 +581,7 @@ class SynapticaMemory:
         )
 
     def state_dict(self) -> Dict[str, Any]:
-        return {
+        st: Dict[str, Any] = {
             "input_size": int(self.input_size),
             "num_slots": int(self.num_slots),
 
@@ -452,6 +599,10 @@ class SynapticaMemory:
             "token_total": int(self.token_total),
             "node": self.node.state_dict(),
         }
+        au = getattr(self, "attn_u", None)
+        if au is not None:
+            st["attn_u"] = au.detach().cpu().clone()
+        return st
 
     @staticmethod
     def _as_token_ids(p: Any) -> List[int]:
@@ -473,7 +624,10 @@ class SynapticaMemory:
 
         self._cache_order = OrderedDict.fromkeys(sorted(self.payloads))
         self._pattern_cache.clear()
+        self._pattern_index.clear()
         self._slot_ver.clear()
+        self._slot_cursor = 0
+        self._slab_cap = 0
         self.embedding_dim = int(state["embedding_dim"])
         self.token_dim = int(state["token_dim"])
         self.pattern_len = int(state.get("pattern_len", 0))
@@ -490,6 +644,8 @@ class SynapticaMemory:
 
         if self.node.lateral is not None:
             self.lateral_cfg = self.node.lateral.cfg
+        if "attn_u" in state and state["attn_u"] is not None:
+            self.attn_u = state["attn_u"].clone().to(dev)
 
         self._bump()
         return self
@@ -499,6 +655,8 @@ class SynapticaMemory:
 
         if index is not None:
             self._pattern_cache.pop(int(index), None)
+            if 0 <= int(index) < int(self._slab_cap):
+                self._slab_ready[int(index)] = False
         idx = self.store_payload_only(payload, index, pattern=pattern)
         ids = self.segment_token_ids(idx) or []
         if ids:
@@ -558,15 +716,19 @@ class SynapticaMemory:
         return index
 
     def _next_free_slot(self) -> int:
-        i = 0
+        i = int(self._slot_cursor)
         if self.file is None and self.segment_store is None:
+            if i > 0 and (i - 1) not in self.payloads:
+                i = 0
             while i in self.payloads:
                 i += 1
+            self._slot_cursor = i
             return i
-        while (i in self.payloads
-               or (self.file is not None and (i in self._file_ids or self.file.has(i)))
-               or (self.segment_store is not None and self.segment_store.has(i))):
+        if i > 0 and not self.has_slot(i - 1):
+            i = 0
+        while self.has_slot(i):
             i += 1
+        self._slot_cursor = i
         return i
 
     def _require_encoder(self) -> Any:
@@ -628,7 +790,8 @@ class SynapticaMemory:
 
     def _cached_pattern(self, slot: int) -> Optional[Tensor]:
         if self.file is not None:
-            raw = self.file.bitmap(int(slot))
+            pend_raw = self._file_pending.get(int(slot))
+            raw = np.frombuffer(pend_raw, dtype=np.uint8) if pend_raw is not None else self.file.bitmap(int(slot))
             if raw is not None:
                 n = int(self.pattern_len) or 8192
                 packed = torch.from_numpy(np.asarray(raw, dtype=np.uint8).copy())
@@ -732,6 +895,93 @@ class SynapticaMemory:
         self._c_pool_aux[_key] = out
         return out
 
+    def _ensure_slab_capacity(self, min_cap: int, packed_bytes: int, seg_tokens: int) -> None:
+        if (
+            self._slab_cap > 0
+            and (self._slab_packed_bytes != packed_bytes or self._slab_seg_tokens != seg_tokens)
+        ):
+            self._slab_cap = 0
+        if self._slab_cap >= min_cap:
+            return
+        new_cap = max(256, self._slab_cap * 2 if self._slab_cap > 0 else 256)
+        while new_cap < min_cap:
+            new_cap *= 2
+        new_packed = np.zeros((new_cap, packed_bytes), dtype=np.uint8)
+        new_scale = np.ones((new_cap,), dtype=np.float32)
+        new_valid = np.zeros((new_cap, seg_tokens), dtype=np.bool_)
+        new_gb = np.ones((new_cap, seg_tokens), dtype=np.float32)
+        new_ready = np.zeros((new_cap,), dtype=np.bool_)
+        if self._slab_cap > 0:
+            c = self._slab_cap
+            new_packed[:c] = self._slab_packed
+            new_scale[:c] = self._slab_scale
+            new_valid[:c] = self._slab_valid
+            new_gb[:c] = self._slab_gb
+            new_ready[:c] = self._slab_ready
+        self._slab_packed = new_packed
+        self._slab_scale = new_scale
+        self._slab_valid = new_valid
+        self._slab_gb = new_gb
+        self._slab_ready = new_ready
+        self._slab_packed_bytes = packed_bytes
+        self._slab_seg_tokens = seg_tokens
+        self._slab_cap = new_cap
+
+    def _populate_slab_slots(self, indices: Sequence[int]) -> None:
+        if not indices:
+            return
+        p_len = int(self.pattern_len)
+        t_dims = int(self._token_dims)
+        if p_len <= 0 or (p_len % 8) != 0 or t_dims <= 0 or (p_len % t_dims) != 0:
+            return
+        packed_bytes = p_len // 8
+        seg_tokens = p_len // t_dims
+        max_sl = max(int(s) for s in indices)
+        self._ensure_slab_capacity(max_sl + 1, packed_bytes, seg_tokens)
+        bad_ids = set(int(x) for x in (getattr(self, "special_token_ids", None) or ()))
+        for sl_raw in indices:
+            sl = int(sl_raw)
+            ids = self.segment_token_ids(sl) or []
+            if len(ids) != seg_tokens:
+                self._slab_ready[sl] = False
+                continue
+            raw_u8: Optional[np.ndarray] = None
+            scale = 1.0
+            hit = self._pattern_cache.get(sl)
+            if hit is not None:
+                ver, packed, sc, n, dense = hit
+                if dense is None and int(n) == p_len and int(self._slot_ver.get(sl, 0)) == int(ver):
+                    raw_u8 = packed.contiguous().numpy().view(np.uint8)
+                    scale = float(sc)
+            elif self.file is not None and p_len == 8192:
+                pend_raw = self._file_pending.get(sl)
+                f_bmp = np.frombuffer(pend_raw, dtype=np.uint8) if pend_raw is not None else self.file.bitmap(sl)
+                if f_bmp is not None:
+                    raw_u8 = np.asarray(f_bmp, dtype=np.uint8)
+                    scale = max(1.0, float(np.unpackbits(raw_u8, bitorder="little")[:p_len].sum()))
+            if raw_u8 is None or int(raw_u8.size) != packed_bytes:
+                self._slab_ready[sl] = False
+                continue
+
+            self._slab_packed[sl] = raw_u8
+            self._slab_scale[sl] = scale
+            vlen_opt = self.valid_len(ids)
+            vlen = seg_tokens if vlen_opt is None else min(seg_tokens, max(0, int(vlen_opt)))
+            vmask = np.zeros((seg_tokens,), dtype=np.bool_)
+            if vlen > 0:
+                vmask[:vlen] = True
+            if bad_ids:
+                for j, tid in enumerate(ids):
+                    if int(tid) in bad_ids:
+                        vmask[j] = False
+            self._slab_valid[sl] = vmask
+            gb = len_gate(self.token_lens(ids))
+            if gb is not None:
+                self._slab_gb[sl] = gb.detach().cpu().numpy().reshape(seg_tokens)
+            else:
+                self._slab_gb[sl].fill(1.0)
+            self._slab_ready[sl] = True
+
     def _recall_pool_ranked(
         self,
         query_tokens: Tensor,
@@ -743,6 +993,88 @@ class SynapticaMemory:
         query_valid: Optional[int] = None,
         scope: Optional[Sequence[int]] = None,
     ) -> Optional[Tuple[List[Tuple[int, float, int]], List[int], Tensor, Tensor]]:
+        p_len = int(self.pattern_len)
+        t_dims = int(self._token_dims)
+        if pool and p_len > 0 and (p_len % 8) == 0 and t_dims > 0 and (p_len % t_dims) == 0:
+            pool_arr = np.asarray(pool, dtype=np.int64)
+            max_p = int(pool_arr.max())
+            if max_p >= int(self._slab_cap) or not bool(self._slab_ready[pool_arr].all()):
+                missing = [
+                    int(s) for s in pool_arr.tolist()
+                    if int(s) >= int(self._slab_cap) or not bool(self._slab_ready[int(s)])
+                ]
+                need_enc = [s for s in missing if self._cached_pattern(s) is None]
+                if need_enc and self.segment_encoder is not None:
+                    for s in need_enc:
+                        ids_s = self.segment_token_ids(s) or []
+                        if ids_s:
+                            self._remember_pattern(s, ids_s, self.prepare(self._encode(ids_s)[1]))
+                self._populate_slab_slots(missing)
+            if max_p < int(self._slab_cap) and bool(self._slab_ready[pool_arr].all()):
+                qp = matcher._prep(query_tokens)
+                nq, kdim = int(qp.shape[0]), int(qp.shape[1])
+                seg_tokens = p_len // t_dims
+                nq_v = nq if query_valid is None else max(0, min(int(query_valid), nq))
+                if kdim == t_dims:
+                    if nq == 0 or nq_v == 0:
+                        return None
+                    batch_step = 4096
+                    n_pool = int(pool_arr.size)
+                    all_scores: List[Tensor] = []
+                    all_lens: List[Tensor] = []
+                    theta = float(matcher.theta)
+                    for i0 in range(0, n_pool, batch_step):
+                        idx_chunk = pool_arr[i0 : i0 + batch_step]
+                        bsz = int(idx_chunk.size)
+                        bits_u8 = np.unpackbits(self._slab_packed[idx_chunk], axis=1, bitorder="little")
+                        pats = torch.from_numpy(bits_u8).to(torch.float32)
+                        pats.div_(torch.from_numpy(self._slab_scale[idx_chunk]).view(bsz, 1))
+                        cols = pats.view(bsz, seg_tokens, kdim)
+                        if matcher.normalize:
+                            cols = cols / cols.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                        valid_m = torch.from_numpy(self._slab_valid[idx_chunk])
+                        gb_m = torch.from_numpy(self._slab_gb[idx_chunk])
+                        rowmax = qp.new_empty(bsz, nq_v)
+                        sub_chunk = max(1, (8 * 1024 * 1024) // max(1, nq_v * seg_tokens))
+                        for s0 in range(0, bsz, sub_chunk):
+                            s1 = min(bsz, s0 + sub_chunk)
+                            rows = qp[:nq_v].expand(s1 - s0, -1, -1)
+                            sim = torch.bmm(rows, cols[s0:s1].transpose(1, 2))
+                            if theta > 0.0:
+                                sim.masked_fill_(~(sim >= theta), 0.0)
+                            else:
+                                sim.clamp_min_(0.0)
+                            sim.mul_(gb_m[s0:s1, None, :])
+                            sim.masked_fill_(~valid_m[s0:s1, None, :], 0.0)
+                            rowmax[s0:s1] = sim.amax(dim=2)
+                            del sim
+                        sc_c, ln_c = kadane_rows(rowmax)
+                        all_scores.append(sc_c)
+                        all_lens.append(ln_c)
+                    scores_cat = torch.cat(all_scores, dim=0)
+                    lens_cat = torch.cat(all_lens, dim=0)
+                    slots_list = [int(x) for x in pool_arr.tolist()]
+                    keep_k = min(max(0, int(k)), int(scores_cat.numel()))
+                    tops: List[Tuple[int, float, int]] = []
+                    if keep_k > 0:
+                        step_k = max(1, int(_POOL_CHUNK))
+                        if n_pool <= step_k:
+                            vals, idxs = torch.topk(scores_cat, keep_k)
+                            tops = [
+                                (slots_list[int(b)], float(vals[j]), int(lens_cat[int(b)]))
+                                for j, b in enumerate(idxs.tolist())
+                            ]
+                        else:
+                            for c0 in range(0, n_pool, step_k):
+                                sub_s = scores_cat[c0 : min(n_pool, c0 + step_k)]
+                                kk = min(keep_k, int(sub_s.numel()))
+                                vals, idxs = torch.topk(sub_s, kk)
+                                for j, b in enumerate(idxs.tolist()):
+                                    tops.append((slots_list[c0 + int(b)], float(vals[j]), int(lens_cat[c0 + int(b)])))
+                            tops.sort(key=lambda t: -t[1])
+                            tops = tops[:keep_k]
+                    return (tops, slots_list, scores_cat, lens_cat)
+
         _cand_valid, _cand_ids, _bad_ids = self._recall_pool_aux(pool, scope)
         _tops: List[Tuple[int, float, int]] = []
         _slots: List[int] = []
@@ -857,7 +1189,7 @@ class SynapticaMemory:
         if int(_ver) == int(self._state_version):
             return _cached
         if self.file is not None:
-            out = sorted(int(s) for s in self.file.slots())
+            out = sorted({int(s) for s in self.file.slots()} | {int(s) for s in self._file_ids})
         elif self.segment_store is not None:
             out = [int(s) for s in self.segment_store.slots]
         else:
@@ -1149,6 +1481,7 @@ class SynapticaMemory:
             _ids = self.segment_token_ids(_sl) or []
             if _ids:
                 self._remember_pattern(_sl, _ids, pats[_i])
+        self._populate_slab_slots(idx)
         self.node.reset()
 
         self._bump()

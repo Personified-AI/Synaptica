@@ -9,6 +9,10 @@ Providing an associative long-term memory and context expansion system for LLMs,
 
 [中文](README.md) | English
 
+> [!TIP]
+> This repository contains only the basic Synaptica structure.
+> In a production environment, you will likely (almost certainly) need to make engineering modifications and optimisations to adapt it to your needs and make it work better!
+
 ## Quick Start
 
 Requires PyTorch 2.x, `transformers>=4.56` (5.x for Qwen3.5), and a Hugging Face causal language model that returns the hidden states of an intermediate layer. Add `package/` to `PYTHONPATH` and import from `session`, `snn.memory` and `ann.llm.backend`; with the repository root on the path, import from `package.session` instead.
@@ -60,12 +64,21 @@ print(res.recalled[:10], res.context[:200])
 
 ## Benchmarks
 
-InfiniteBench:
-![Accuracy of the retrieval and full-context arms](assets/Infinitebench_en.png)
+InfiniteBench (`Qwen3.5-9B`):
+![InfiniteBench accuracy of the retrieval and full-context arms](assets/Infinitebench_en.png)
+
+L-Eval (`Qwen3.5-9B`, 7 closed-ended tasks, 1,047 items):
+![L-Eval exact match of the retrieval and full-context arms](assets/LEval_en.png)
+
+`32K → 10M` Context Scaling & RULER (Internal 33B Full-NoPE Model + CPU Synaptica):
+![32K to 10M RULER accuracy and O(1) hardware scaling](assets/NoPE_10M_en.png)
+
+`32K → 10M` Paired BABILong Comparison, LongMemEval & Cross-Backbone HotpotQA:
+![32K to 10M paired BABILong comparison, LongMemEval and 5-backbone HotpotQA](assets/Compare_10M_en.png)
 
 ## API
 
-### `Synaptica(memory, backend, cfg=None, seed=0)`
+### `Synaptica(memory, backend, cfg=None, seed=0, encoder=None)`
 
 All arguments are keyword arguments.
 
@@ -73,6 +86,7 @@ All arguments are keyword arguments.
 - `backend`: language-model backend implementing at least `embeddings_ids`, `truncated_hidden_attn`, `generate_ids`, `chat_frame_ids`, `decode_attention_mass`, `pad_token_id`, and `decode` (or a `tokenizer` with `decode`).
 - `cfg`: `SynapticaConfig`; the defaults are the recommended configuration.
 - `seed`: `int`, session seed.
+- `encoder`: optional shared read-only `SynapticaEncoder` across sessions (saves `~160 MiB` RAM per session in multi-tenant servers).
 
 | Method                                                              | Description                                                                                                                                     |
 | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -82,29 +96,37 @@ All arguments are keyword arguments.
 | `reset()`                                                           | Clears memory, lateral edges and caches                                                                                                         |
 | `stats(result=None)`                                                | Returns a statistics dict                                                                                                                       |
 | `state_dict()` / `load_state_dict(state)`                           | Memory and encoder archive; loading verifies the encoder config fingerprint                                                                     |
-| `save(path)`                                                        | Write the memory into a single file (see `path` on `SynapticaMemory`)                              |
+| `save(path)`                                                        | Write the memory into a single file (see `path` on `SynapticaMemory`)                                                                           |
+| `compact(path=None)`                                                | Atomically rewrite append-only `.syn8` into a compact single-commit file, returning before/after bytes                                          |
+| `ram_bytes()` / `close()`                                           | Estimate per-session CPU RAM footprint (excluding shared encoder) and close `.syn8` mmap/FD handles                                             |
 
 ### `SynapticaConfig`
 
-| Field                  | Default    | Description                                       |
-| ---------------------- | ---------- | ------------------------------------------------- |
-| `block_tokens`         | `16384`    | Length of one write block (tokens)                |
-| `segment_tokens`       | `64`       | Length of one segment (tokens)                    |
-| `layer`                | `19`       | Decoder layer to read attention from (zero-based) |
-| `attn_block`           | `256`      | Row block size for chunked attention              |
-| `num_neurons`          | `8192`     | Number of spiking neurons, also the pattern width |
-| `code_dim`             | `4096`     | Input dimension of the segment projection         |
-| `pulse_seed`           | `20240315` | Seed of the projection matrix                     |
-| `seq_theta`            | `0.4`      | Cosine threshold of anchor scoring                |
-| `seq_steps`            | `6`        | Pulse steps during recall                         |
-| `graph_pos_debias`     | `1.0`      | Positional debias coefficient, `0` disables it    |
-| `graph_out_degree`     | `3`        | Outgoing edges kept per attender                  |
-| `graph_max_in_degree`  | `4`        | In-degree limit per target                        |
-| `graph_gate_keep`      | `0.5`      | Quantile of the anchor cursor gate                |
-| `ref_anchor_k`         | `5`        | Anchor segments kept per recall round             |
-| `recall_per_carrier_k` | `1`        | Candidate segments expanded per carrier           |
-| `gen_max_new_tokens`   | `512`      | Generation limit                                  |
-| `device`               | `"cpu"`    | Compute device                                    |
+| Field                    | Default    | Description                                                                      |
+| ------------------------ | ---------- | -------------------------------------------------------------------------------- |
+| `block_tokens`           | `16384`    | Length of one write block (tokens)                                               |
+| `segment_tokens`         | `64`       | Length of one segment (tokens)                                                   |
+| `layer`                  | `19`       | Decoder layer to read attention from (zero-based)                                |
+| `attn_block`             | `256`      | Row block size for chunked attention                                             |
+| `num_neurons`            | `8192`     | Number of spiking neurons, also the pattern width                                |
+| `code_dim`               | `4096`     | Input dimension of the segment projection                                        |
+| `pulse_seed`             | `20240315` | Seed of the projection matrix                                                    |
+| `seq_theta`              | `0.4`      | Cosine threshold of anchor scoring                                               |
+| `seq_steps`              | `6`        | Pulse steps during recall                                                        |
+| `graph_pos_debias`       | `1.0`      | Positional debias coefficient, `0` disables it                                   |
+| `graph_out_degree`       | `3`        | Outgoing edges kept per attender                                                 |
+| `graph_max_in_degree`    | `4`        | In-degree limit per target                                                       |
+| `graph_causal`           | `True`     | Causal lower-triangular + mirrored graph mode (`False` for bidirectional models) |
+| `graph_sym_debias`       | `False`    | Symmetric relative-distance `\|i-j\|` positional debias                          |
+| `graph_mutual_boost`     | `0.0`      | Mutual-attention geometric mean boost in non-causal mode                         |
+| `unbiased`               | `False`    | Unbiased mode preset (sets `graph_pos_debias=0` and `graph_causal=False`)        |
+| `skip_qa_forward`        | `True`     | Skip unused block hidden forward during QA / `ask`                               |
+| `graph_gate_keep`        | `0.5`      | Quantile of the anchor cursor gate                                               |
+| `ref_anchor_k`           | `5`        | Anchor segments kept per recall round                                            |
+| `recall_per_carrier_k`   | `1`        | Candidate segments expanded per carrier                                          |
+| `recall_neighbor_radius` | `0`        | Neighbor diffusion radius (`1` also recalls `s±1` to avoid chunk-boundary cuts)  |
+| `gen_max_new_tokens`     | `512`      | Generation limit                                                                 |
+| `device`                 | `"cpu"`    | Compute device                                                                   |
 
 ### `SynapticaMemory(input_size, num_slots, *, ...)`
 

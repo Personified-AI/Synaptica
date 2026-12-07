@@ -29,7 +29,8 @@ def _chunked_aggregate(module, query, key, value, attention_mask, scaling, dropo
     block = max(1, int(block))
     # Dense matmul propagates NaNs from zero times a non-finite value, even
     # at causally masked positions. Keep that path for such inputs.
-    prefix_only = (attention_mask is None and block < n_rows
+    is_causal = bool(getattr(getattr(aggregator, "cfg", None), "causal", True))
+    prefix_only = (is_causal and attention_mask is None and block < n_rows
                    and key.shape[2] == value.shape[2] == n_rows
                    and bool(torch.isfinite(value).all()))
     kv_heads = key.shape[1]
@@ -42,7 +43,7 @@ def _chunked_aggregate(module, query, key, value, attention_mask, scaling, dropo
         block_size = min(block, n_rows)
         future = torch.ones((block_size, block_size), dtype=torch.bool,
                             device=query.device).triu_(1)
-    else:
+    elif is_causal:
         rows = torch.arange(n_rows, device=query.device)
     add_prefix = getattr(aggregator, "add_causal_rows", None)
     first_row = getattr(aggregator, "first_attention_row", 0)
@@ -61,8 +62,9 @@ def _chunked_aggregate(module, query, key, value, attention_mask, scaling, dropo
             v = value[:, :, :end]
         else:
             scores = torch.matmul(q, key.transpose(-1, -2)) * scaling
-            future_rows = rows.view(1, -1) > rows[start:end].view(-1, 1)
-            scores.masked_fill_(future_rows, float("-inf"))
+            if is_causal:
+                future_rows = rows.view(1, -1) > rows[start:end].view(-1, 1)
+                scores.masked_fill_(future_rows, float("-inf"))
             if attention_mask is not None:
                 scores = scores + attention_mask[:, :, start:end, :]
             v = value

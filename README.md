@@ -9,6 +9,10 @@
 
 中文 | [English](README-en.md)
 
+> [!TIP]
+> 本仓库中只包含基本 Synaptica 结构。
+> 在生产中，你可能（几乎一定）需要对其进行工程上的修改和优化，以适配你的需要，并让它工作的更好！
+
 ## 快速上手
 
 依赖 PyTorch 2.x、`transformers>=4.56`（Qwen3.5 需要 5.x），以及一个能返回中间层隐状态的 Hugging Face 因果语言模型。把 `package/` 加入 `PYTHONPATH` 后按 `session`、`snn.memory`、`ann.llm.backend` 导入；若以仓库根为路径，则按 `package.session` 导入。
@@ -60,12 +64,21 @@ print(res.recalled[:10], res.context[:200])
 
 ## 评测
 
-InfiniteBench:
-![召回臂与完整上下文臂的准确率](assets/Infinitebench_zh.png)
+InfiniteBench（`Qwen3.5-9B`）：
+![InfiniteBench 召回臂与完整上下文臂的准确率](assets/Infinitebench_zh.png)
+
+L-Eval（`Qwen3.5-9B`，7 项闭卷长文任务，1,047 题）：
+![L-Eval 召回臂与完整上下文臂的精确匹配率](assets/LEval_zh.png)
+
+`32K → 10M` 上下文扩展与 RULER（33B 全 NoPE 内部模型 + CPU Synaptica）：
+![32K 至 10M 上下文 RULER 准确率与 O(1) 硬件缩放](assets/NoPE_10M_zh.png)
+
+`32K → 10M` BABILong 双模型同题对比、LongMemEval 与跨主干 HotpotQA 泛化：
+![32K 至 10M BABILong 双模型对比、LongMemEval 与 5 主干 HotpotQA 对比](assets/Compare_10M_zh.png)
 
 ## API
 
-### `Synaptica(memory, backend, cfg=None, seed=0)`
+### `Synaptica(memory, backend, cfg=None, seed=0, encoder=None)`
 
 全部参数为关键字参数。
 
@@ -73,6 +86,7 @@ InfiniteBench:
 - `backend`：语言模型后端，至少实现 `embeddings_ids`、`truncated_hidden_attn`、`generate_ids`、`chat_frame_ids`、`decode_attention_mass`、`pad_token_id`、`decode`（或带 `decode` 的 `tokenizer`）。
 - `cfg`：`SynapticaConfig`，默认值即推荐配置。
 - `seed`：`int`，会话种子。
+- `encoder`：可选的全局只读共享 `SynapticaEncoder`（多会话并发服务时共享同一投影矩阵，每会话省 `~160 MiB` 内存）。
 
 | 方法                                                                | 说明                                                                                            |
 | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
@@ -82,29 +96,37 @@ InfiniteBench:
 | `reset()`                                                           | 清空记忆、侧向边与缓存                                                                          |
 | `stats(result=None)`                                                | 返回统计字典                                                                                    |
 | `state_dict()` / `load_state_dict(state)`                           | 记忆与编码器存档；装载时校验编码器配置指纹                                                      |
-| `save(path)`                                                        | 把记忆写入单文件（见 `SynapticaMemory` 的 `path` 参数）                                          |
+| `save(path)`                                                        | 把记忆写入单文件（见 `SynapticaMemory` 的 `path` 参数）                                         |
+| `compact(path=None)`                                                | 将追加写的 `.syn8` 原子压缩为紧凑单提交文件，返回前后字节数                                     |
+| `ram_bytes()` / `close()`                                           | 估算单会话常驻 CPU 内存占用（不含共享编码器）与释放 `.syn8` mmap/文件句柄                       |
 
 ### `SynapticaConfig`
 
-| 字段                   | 默认值     | 说明                              |
-| ---------------------- | ---------- | --------------------------------- |
-| `block_tokens`         | `16384`    | 每个写块的长度（token）           |
-| `segment_tokens`       | `64`       | 每段长度（token）                 |
-| `layer`                | `19`       | 取注意力的 decoder 层号（0 起算） |
-| `attn_block`           | `256`      | 分块注意力的行块大小              |
-| `num_neurons`          | `8192`     | 脉冲神经元数，也是记忆模式的位数  |
-| `code_dim`             | `4096`     | 段编码投影的输入维                |
-| `pulse_seed`           | `20240315` | 投影矩阵种子                      |
-| `seq_theta`            | `0.4`      | 锚段打分的余弦阈值                |
-| `seq_steps`            | `6`        | 召回时的脉冲步数                  |
-| `graph_pos_debias`     | `1.0`      | 位置偏置衰减系数，`0` 为关闭      |
-| `graph_out_degree`     | `3`        | 每个 attender 保留的出边数        |
-| `graph_max_in_degree`  | `4`        | 每个目标的入度上限                |
-| `graph_gate_keep`      | `0.5`      | 锚段游标门限的分位                |
-| `ref_anchor_k`         | `5`        | 每轮召回保留的锚段数              |
-| `recall_per_carrier_k` | `1`        | 每个载体展开的候选段数            |
-| `gen_max_new_tokens`   | `512`      | 生成上限                          |
-| `device`               | `"cpu"`    | 计算设备                          |
+| 字段                     | 默认值     | 说明                                                                      |
+| ------------------------ | ---------- | ------------------------------------------------------------------------- |
+| `block_tokens`           | `16384`    | 每个写块的长度（token）                                                   |
+| `segment_tokens`         | `64`       | 每段长度（token）                                                         |
+| `layer`                  | `19`       | 取注意力的 decoder 层号（0 起算）                                         |
+| `attn_block`             | `256`      | 分块注意力的行块大小                                                      |
+| `num_neurons`            | `8192`     | 脉冲神经元数，也是记忆模式的位数                                          |
+| `code_dim`               | `4096`     | 段编码投影的输入维                                                        |
+| `pulse_seed`             | `20240315` | 投影矩阵种子                                                              |
+| `seq_theta`              | `0.4`      | 锚段打分的余弦阈值                                                        |
+| `seq_steps`              | `6`        | 召回时的脉冲步数                                                          |
+| `graph_pos_debias`       | `1.0`      | 位置偏置衰减系数，`0` 为关闭                                              |
+| `graph_out_degree`       | `3`        | 每个 attender 保留的出边数                                                |
+| `graph_max_in_degree`    | `4`        | 每个目标的入度上限                                                        |
+| `graph_causal`           | `True`     | 是否按因果下三角与镜像规则构图（原生双向模型设 `False`）                  |
+| `graph_sym_debias`       | `False`    | 是否按对称相对距离 `\|i-j\|` 计算位置纠偏                                 |
+| `graph_mutual_boost`     | `0.0`      | 双向互注意几何均值增益系数                                                |
+| `unbiased`               | `False`    | 无纠偏模式快捷开关（自动设 `graph_pos_debias=0` 且 `graph_causal=False`） |
+| `skip_qa_forward`        | `True`     | 问答模式下跳过未使用的块编码前向                                          |
+| `graph_gate_keep`        | `0.5`      | 锚段游标门限的分位                                                        |
+| `ref_anchor_k`           | `5`        | 每轮召回保留的锚段数                                                      |
+| `recall_per_carrier_k`   | `1`        | 每个载体展开的候选段数                                                    |
+| `recall_neighbor_radius` | `0`        | 召回段邻接扩散半径（如 `1` 会同时带出 `s±1` 避免切块断句）                |
+| `gen_max_new_tokens`     | `512`      | 生成上限                                                                  |
+| `device`                 | `"cpu"`    | 计算设备                                                                  |
 
 ### `SynapticaMemory(input_size, num_slots, *, ...)`
 
