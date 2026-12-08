@@ -24,7 +24,7 @@ __all__ = [
     "morph_units",
 ]
 
-FORMAT_VERSION = "synaptica-vocab-index/1"
+FORMAT_VERSION = "synaptica-vocab-index/2"
 _PROCESS_CACHE: "OrderedDict[str, VocabIndex]" = OrderedDict()
 _PROCESS_CACHE_MAX = 4
 
@@ -158,6 +158,7 @@ class VocabIndex:
         e_iso_f16: Tensor,
         gates: Tensor,
         alnum: List[str],
+        connectors: Optional[Tensor] = None,
         is_dynamic: bool = False,
         dynamic_backend: Any = None,
     ) -> None:
@@ -166,14 +167,22 @@ class VocabIndex:
         self.e_iso_f16 = e_iso_f16
         self.gates = gates
         self.alnum = alnum
+        v_n = int(gates.numel())
+        if connectors is not None and int(connectors.numel()) == v_n:
+            self.connectors = connectors.to(torch.bool)
+        else:
+            self.connectors = torch.zeros((v_n,), dtype=torch.bool)
         self.is_dynamic = bool(is_dynamic)
         self._dynamic_backend = dynamic_backend
 
         self.str_to_tids: Dict[str, List[int]] = defaultdict(list)
-        g_np = self.gates.numpy() if int(self.gates.numel()) > 0 else np.empty(0, dtype=np.float32)
+        self.lower_to_tids: Dict[str, List[int]] = defaultdict(list)
+        g_np = self.gates.numpy() if v_n > 0 else np.empty(0, dtype=np.float32)
         for tid, s in enumerate(self.alnum):
             if s and tid < len(g_np) and float(g_np[tid]) > 0.0:
                 self.str_to_tids[s].append(tid)
+                if len(s) >= 2:
+                    self.lower_to_tids[s.lower()].append(tid)
 
     @property
     def vocab_size(self) -> int:
@@ -247,14 +256,28 @@ class VocabIndex:
             pieces = _decode_vocab_pieces(tokenizer, v)
             alnum = [clean_alnum(p) for p in pieces]
             m_units = np.array([morph_units(p) for p in pieces], dtype=np.float32)
+            conn_np = np.array(
+                [
+                    bool(p)
+                    and ("\ufffd" not in p)
+                    and ("\n" not in p)
+                    and ("\r" not in p)
+                    and (m == 0.0)
+                    for p, m in zip(pieces, m_units)
+                ],
+                dtype=np.bool_,
+            )
         else:
+            pieces = [""] * v
             alnum = [""] * v
             m_units = np.full((v,), 2.0, dtype=np.float32)
+            conn_np = np.zeros((v,), dtype=np.bool_)
 
         for bid in bad_ids:
             if 0 <= bid < v:
                 alnum[bid] = ""
                 m_units[bid] = 0.0
+                conn_np[bid] = False
 
         mu_e = E.mean(dim=0, keepdim=True)
         gen = torch.Generator(device="cpu").manual_seed(int(c.seed))
@@ -314,12 +337,38 @@ class VocabIndex:
             m_cap = torch.from_numpy(np.minimum(1.0, 0.45 * m_units[valid_mask_np]))
             gates[valid_tids] = (m_cap * spec).clamp(0.0, 1.0)
 
+            lower_space_gate: Dict[str, float] = {}
+            for tid in valid_tids.tolist():
+                s = alnum[tid]
+                if s and s.isdigit():
+                    gates[tid] = min(1.0, 0.25 * float(len(s)))
+                    continue
+                p = pieces[tid]
+                if p.startswith(" ") and len(p) >= 3 and p[1:].islower() and p[1:].isalpha():
+                    w_low = p[1:]
+                    gv = float(gates[tid])
+                    prev_g = lower_space_gate.get(w_low)
+                    if prev_g is None or gv < prev_g:
+                        lower_space_gate[w_low] = gv
+
+            if lower_space_gate:
+                for tid in valid_tids.tolist():
+                    p = pieces[tid]
+                    if p.startswith(" "):
+                        continue
+                    s = alnum[tid]
+                    if len(s) >= 2 and s.isalpha() and s[0].isupper() and s[1:].islower():
+                        lg = lower_space_gate.get(s.lower())
+                        if lg is not None and lg < 0.22:
+                            gates[tid] = min(float(gates[tid]), lg * 1.15)
+
         return cls(
             cfg=c,
             fingerprint=fp,
             e_iso_f16=e_iso_f16,
             gates=gates,
             alnum=alnum,
+            connectors=torch.from_numpy(conn_np),
         )
 
     @classmethod
@@ -370,6 +419,7 @@ class VocabIndex:
             self.e_iso_f16 = torch.cat([self.e_iso_f16, embs_norm], dim=0)
 
         new_gates = torch.zeros((len(add_ids),), dtype=torch.float32)
+        new_conns = torch.zeros((len(add_ids),), dtype=torch.bool)
         for idx, tid in enumerate(add_ids):
             if tid in bad_ids:
                 self.alnum.append("")
@@ -378,16 +428,32 @@ class VocabIndex:
                 p = _decode_single_piece(tok, tid)
                 s = clean_alnum(p)
                 m = morph_units(p)
+                if p and ("\ufffd" not in p) and ("\n" not in p) and ("\r" not in p) and m == 0.0:
+                    new_conns[idx] = True
             else:
                 s = ""
                 m = 2.0
             self.alnum.append(s)
             if m > 0.0:
-                g_val = float(min(1.0, 0.45 * m))
+                g_val = min(1.0, 0.25 * float(len(s))) if (s and s.isdigit()) else float(min(1.0, 0.45 * m))
                 new_gates[idx] = g_val
                 if s:
                     self.str_to_tids[s].append(tid)
+                    if len(s) >= 2:
+                        self.lower_to_tids[s.lower()].append(tid)
         self.gates = torch.cat([self.gates, new_gates], dim=0)
+        self.connectors = torch.cat([self.connectors, new_conns], dim=0)
+
+    def connector_mask(self, token_ids: Sequence[int]) -> Tensor:
+        if not token_ids:
+            return torch.zeros((0,), dtype=torch.bool)
+        self.ensure_tokens(token_ids)
+        v = int(self.connectors.numel())
+        idx = torch.as_tensor([int(t) for t in token_ids], dtype=torch.long)
+        valid = (idx >= 0) & (idx < v)
+        safe = idx.clamp(0, max(0, v - 1))
+        out = self.connectors.index_select(0, safe) if v > 0 else torch.zeros_like(idx, dtype=torch.bool)
+        return valid & out
 
     def token_gates(self, token_ids: Sequence[int]) -> Tensor:
         if not token_ids:
@@ -413,6 +479,7 @@ class VocabIndex:
             "e_iso_f16": self.e_iso_f16,
             "gates": self.gates,
             "alnum": self.alnum,
+            "connectors": self.connectors,
         }
         torch.save(payload, str(tmp))
         os.replace(str(tmp), str(dst))
@@ -436,12 +503,15 @@ class VocabIndex:
         if expected_fingerprint is not None and fp != expected_fingerprint:
             raise ValueError(f"词表索引指纹不匹配：缓存 {fp} vs 当前模型 {expected_fingerprint}")
         cfg = VocabIndexConfig(**dict(state["config"]))
+        conn_raw = state.get("connectors")
+        conn_t = torch.as_tensor(conn_raw, dtype=torch.bool) if conn_raw is not None else None
         return cls(
             cfg=cfg,
             fingerprint=fp,
             e_iso_f16=torch.as_tensor(state["e_iso_f16"], dtype=torch.float16),
             gates=torch.as_tensor(state["gates"], dtype=torch.float32),
             alnum=[str(x) for x in state["alnum"]],
+            connectors=conn_t,
         )
 
     @classmethod
@@ -638,34 +708,50 @@ class LexiconPostingIndex:
                 act_list = act_tids.tolist()
 
                 for row_i, qtid in enumerate(missing_q):
+                    qs = self.vocab.alnum[qtid] if qtid < len(self.vocab.alnum) else ""
+                    is_num = bool(qs and qs.isdigit())
                     nbs: Dict[int, float] = {}
                     if qtid in self._active_set:
                         nbs[qtid] = 1.0
-                    for vl, ix in zip(vals_m[row_i].tolist(), idxs_m[row_i].tolist()):
-                        if vl < theta:
-                            break
-                        vtid = act_list[ix]
-                        vl_c = min(1.0, float(vl))
-                        if vl_c > nbs.get(vtid, 0.0):
-                            nbs[vtid] = vl_c
+                    if is_num:
+                        for vtid in self.vocab.str_to_tids.get(qs, ()):
+                            if vtid in self._active_set and 1.0 > nbs.get(vtid, 0.0):
+                                nbs[vtid] = 1.0
+                    else:
+                        for vl, ix in zip(vals_m[row_i].tolist(), idxs_m[row_i].tolist()):
+                            if vl < theta:
+                                break
+                            vtid = act_list[ix]
+                            vs = self.vocab.alnum[vtid] if vtid < len(self.vocab.alnum) else ""
+                            if vs and vs.isdigit():
+                                continue
+                            vl_c = min(1.0, float(vl))
+                            if vl_c > nbs.get(vtid, 0.0):
+                                nbs[vtid] = vl_c
 
-                    qs = self.vocab.alnum[qtid] if qtid < len(self.vocab.alnum) else ""
-                    if qs:
-                        is_ascii = all(ord(c) < 0x0250 for c in qs)
-                        min_sub = 3 if is_ascii else 1
-                        if len(qs) >= 2:
-                            for k in range(min_sub, len(qs)):
-                                for sub_s in (qs[:k], qs[len(qs) - k :]):
-                                    for vtid in self.vocab.str_to_tids.get(sub_s, ()):
-                                        if vtid in self._active_set and affix_w > nbs.get(vtid, 0.0):
-                                            nbs[vtid] = affix_w
-                        if len(qs) >= min_sub:
-                            for vtid in self._prefix_map.get(qs, ()):
-                                if affix_w > nbs.get(vtid, 0.0):
-                                    nbs[vtid] = affix_w
-                            for vtid in self._suffix_map.get(qs, ()):
-                                if affix_w > nbs.get(vtid, 0.0):
-                                    nbs[vtid] = affix_w
+                        if qs:
+                            for vtid in self.vocab.str_to_tids.get(qs, ()):
+                                if vtid in self._active_set and 0.98 > nbs.get(vtid, 0.0):
+                                    nbs[vtid] = 0.98
+                            if len(qs) >= 3 and qs.isalpha():
+                                for vtid in self.vocab.lower_to_tids.get(qs.lower(), ()):
+                                    if vtid in self._active_set and 0.92 > nbs.get(vtid, 0.0):
+                                        nbs[vtid] = 0.92
+                            is_ascii = all(ord(c) < 0x0250 for c in qs)
+                            min_sub = 3 if is_ascii else 1
+                            if len(qs) >= 2:
+                                for k in range(min_sub, len(qs)):
+                                    for sub_s in (qs[:k], qs[len(qs) - k :]):
+                                        for vtid in self.vocab.str_to_tids.get(sub_s, ()):
+                                            if vtid in self._active_set and affix_w > nbs.get(vtid, 0.0):
+                                                nbs[vtid] = affix_w
+                            if len(qs) >= min_sub:
+                                for vtid in self._prefix_map.get(qs, ()):
+                                    if affix_w > nbs.get(vtid, 0.0):
+                                        nbs[vtid] = affix_w
+                                for vtid in self._suffix_map.get(qs, ()):
+                                    if affix_w > nbs.get(vtid, 0.0):
+                                        nbs[vtid] = affix_w
 
                     ranked = sorted(nbs.items(), key=lambda x: -x[1])[:32]
                     self._q_nb_cache[qtid] = (self._lexicon_ver, ranked)
@@ -699,11 +785,32 @@ class LexiconPostingIndex:
         tail_cap = int(cfg.fallback_tail_slots)
 
         gq_list = query_gates.detach().to("cpu", torch.float32).reshape(-1).tolist()
+        max_gq = 0.0
+        for i in range(nq):
+            if skip_lexical_mask is not None and i < len(skip_lexical_mask) and bool(skip_lexical_mask[i]):
+                continue
+            gqi = float(gq_list[i]) if i < len(gq_list) else 0.0
+            if gqi > max_gq:
+                max_gq = gqi
+        eff_seed_min = min(seed_min, 0.70 * max_gq) if max_gq > 0.0 else seed_min
+
         row_entries: List[List[Tuple[int, float]]] = [[] for _ in range(nq)]
+        pos_exact_tids: List[List[int]] = [[] for _ in range(nq)]
         matched_vocab: Set[int] = set()
         cand_set: Set[int] = set()
 
         import bisect
+
+        def _posting_slice_np(vtid: int) -> Optional[np.ndarray]:
+            arr = self.postings.get(vtid)
+            if not arr:
+                return None
+            end = len(arr)
+            if slot_upper_bound is not None and arr[-1] >= int(slot_upper_bound):
+                end = bisect.bisect_left(arr, int(slot_upper_bound))
+            if end <= 0:
+                return None
+            return np.frombuffer(arr, dtype=np.uint32, count=end)
 
         def _collect_posting(vtid: int, limit: int) -> None:
             arr = self.postings.get(vtid)
@@ -730,7 +837,7 @@ class LexiconPostingIndex:
                 continue
             qtid = int(query_ids[i])
             nbs = nb_map.get(qtid, ())
-            is_seed = gqi >= seed_min
+            is_seed = gqi >= eff_seed_min
             for vtid, sim_v in nbs:
                 if float(sim_v) < eff_min_sim:
                     continue
@@ -744,8 +851,47 @@ class LexiconPostingIndex:
                     continue
                 row_entries[i].append((vtid, w_iv))
                 matched_vocab.add(vtid)
-                if is_seed and gvi >= seed_min and sim_v >= eff_min_sim:
+                if float(sim_v) >= 0.90:
+                    pos_exact_tids[i].append(vtid)
+                if is_seed and gvi >= eff_seed_min and sim_v >= eff_min_sim:
                     _collect_posting(vtid, max_per_seed)
+
+        # Intersect postings of contiguous multi-token sub-seed spans (e.g. split digits "54977" or compound subwords)
+        r0 = 0
+        while r0 < nq:
+            if not pos_exact_tids[r0]:
+                r0 += 1
+                continue
+            r1 = r0 + 1
+            while r1 < nq and pos_exact_tids[r1]:
+                r1 += 1
+            if r1 - r0 >= 2:
+                span_g = [float(gq_list[j]) for j in range(r0, r1)]
+                if any(g < eff_seed_min for g in span_g) and sum(span_g) >= eff_seed_min:
+                    pos_arrays: List[np.ndarray] = []
+                    possible = True
+                    for j in range(r0, r1):
+                        sub_arrs = [a for vt in pos_exact_tids[j] if (a := _posting_slice_np(vt)) is not None]
+                        if not sub_arrs:
+                            possible = False
+                            break
+                        pos_arrays.append(sub_arrs[0] if len(sub_arrs) == 1 else np.unique(np.concatenate(sub_arrs)))
+                    if possible and len(pos_arrays) >= 2:
+                        pos_arrays.sort(key=lambda a: int(a.size))
+                        acc = pos_arrays[0]
+                        for nxt in pos_arrays[1:]:
+                            if acc.size == 0:
+                                break
+                            acc = np.intersect1d(acc, nxt, assume_unique=True)
+                        if acc.size > 0:
+                            tail = acc[-max_per_seed:] if max_per_seed > 0 else acc
+                            if allowed_slots is not None:
+                                for s in tail.tolist():
+                                    if int(s) in allowed_slots:
+                                        cand_set.add(int(s))
+                            else:
+                                cand_set.update(int(s) for s in tail.tolist())
+            r0 = r1
 
         if not cand_set:
             # Fallback 1: any matched vocab token's tail postings

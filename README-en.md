@@ -66,17 +66,7 @@ print(res.recalled[:10], res.context[:200])
 
 ## Benchmarks
 
-InfiniteBench (`Qwen3.5-9B`):
-![InfiniteBench accuracy of the retrieval and full-context arms](assets/Infinitebench_en.png)
-
-L-Eval (`Qwen3.5-9B`, 7 closed-ended tasks, 1,047 items):
-![L-Eval exact match of the retrieval and full-context arms](assets/LEval_en.png)
-
-`32K → 10M` Context Scaling & RULER (Internal 33B Full-NoPE Model + CPU Synaptica):
-![32K to 10M RULER accuracy and O(1) hardware scaling](assets/NoPE_10M_en.png)
-
-`32K → 10M` Paired BABILong Comparison, LongMemEval & Cross-Backbone HotpotQA:
-![32K to 10M paired BABILong comparison, LongMemEval and 5-backbone HotpotQA](assets/Compare_10M_en.png)
+Due to changes at the architectural level, we will need some time to rerun all these benchmarks.
 
 ## API
 
@@ -104,32 +94,32 @@ All arguments are keyword arguments.
 
 ### `SynapticaConfig`
 
-| Field                    | Default    | Description                                                                      |
-| ------------------------ | ---------- | -------------------------------------------------------------------------------- |
-| `block_tokens`           | `16384`    | Length of one write block (tokens)                                               |
-| `segment_tokens`         | `64`       | Length of one segment (tokens)                                                   |
-| `layer`                  | `19`       | Decoder layer to read attention from (zero-based)                                |
-| `attn_block`             | `256`      | Row block size for chunked attention                                             |
-| `num_neurons`            | `8192`     | Nominal encoder width                                                            |
-| `code_dim`               | `4096`     | Nominal embedding dimension                                                      |
-| `pulse_seed`             | `20240315` | Deterministic sampling seed for vocabulary isotropy and hubness calibration      |
+| Field                    | Default    | Description                                                                         |
+| ------------------------ | ---------- | ----------------------------------------------------------------------------------- |
+| `block_tokens`           | `16384`    | Length of one write block (tokens)                                                  |
+| `segment_tokens`         | `64`       | Length of one segment (tokens)                                                      |
+| `layer`                  | `19`       | Decoder layer to read attention from (zero-based)                                   |
+| `attn_block`             | `256`      | Row block size for chunked attention                                                |
+| `num_neurons`            | `8192`     | Nominal encoder width                                                               |
+| `code_dim`               | `4096`     | Nominal embedding dimension                                                         |
+| `pulse_seed`             | `20240315` | Deterministic sampling seed for vocabulary isotropy and hubness calibration         |
 | `vocab_cache_dir`        | `None`     | Disk cache directory for `VocabIndex` (defaults to `.vocab_cache/` next to `.syn8`) |
-| `seq_theta`              | `0.4`      | Cosine threshold of anchor scoring                                               |
-| `seq_steps`              | `6`        | Pulse steps during recall                                                        |
-| `graph_pos_debias`       | `1.0`      | Positional debias coefficient, `0` disables it                                   |
-| `graph_out_degree`       | `3`        | Outgoing edges kept per attender                                                 |
-| `graph_max_in_degree`    | `4`        | In-degree limit per target                                                       |
-| `graph_causal`           | `True`     | Causal lower-triangular + mirrored graph mode (`False` for bidirectional models) |
-| `graph_sym_debias`       | `False`    | Symmetric relative-distance `\|i-j\|` positional debias                          |
-| `graph_mutual_boost`     | `0.0`      | Mutual-attention geometric mean boost in non-causal mode                         |
-| `unbiased`               | `False`    | Unbiased mode preset (sets `graph_pos_debias=0` and `graph_causal=False`)        |
-| `skip_qa_forward`        | `True`     | Skip unused block hidden forward during QA / `ask`                               |
-| `graph_gate_keep`        | `0.5`      | Quantile of the anchor cursor gate                                               |
-| `ref_anchor_k`           | `5`        | Anchor segments kept per recall round                                            |
-| `recall_per_carrier_k`   | `1`        | Candidate segments expanded per carrier                                          |
-| `recall_neighbor_radius` | `0`        | Neighbor diffusion radius (`1` also recalls `s±1` to avoid chunk-boundary cuts)  |
-| `gen_max_new_tokens`     | `512`      | Generation limit                                                                 |
-| `device`                 | `"cpu"`    | Compute device                                                                   |
+| `seq_theta`              | `0.4`      | Cosine threshold of anchor scoring                                                  |
+| `seq_steps`              | `6`        | Pulse steps during recall                                                           |
+| `graph_pos_debias`       | `1.0`      | Positional debias coefficient, `0` disables it                                      |
+| `graph_out_degree`       | `3`        | Outgoing edges kept per attender                                                    |
+| `graph_max_in_degree`    | `4`        | In-degree limit per target                                                          |
+| `graph_causal`           | `True`     | Causal lower-triangular + mirrored graph mode (`False` for bidirectional models)    |
+| `graph_sym_debias`       | `False`    | Symmetric relative-distance `\|i-j\|` positional debias                             |
+| `graph_mutual_boost`     | `0.0`      | Mutual-attention geometric mean boost in non-causal mode                            |
+| `unbiased`               | `False`    | Unbiased mode preset (sets `graph_pos_debias=0` and `graph_causal=False`)           |
+| `skip_qa_forward`        | `True`     | Skip unused block hidden forward during QA / `ask`                                  |
+| `graph_gate_keep`        | `0.5`      | Quantile of the anchor cursor gate                                                  |
+| `ref_anchor_k`           | `5`        | Anchor segments kept per recall round                                               |
+| `recall_per_carrier_k`   | `1`        | Candidate segments expanded per carrier                                             |
+| `recall_neighbor_radius` | `0`        | Neighbor diffusion radius (`1` also recalls `s±1` to avoid chunk-boundary cuts)     |
+| `gen_max_new_tokens`     | `512`      | Generation limit                                                                    |
+| `device`                 | `"cpu"`    | Compute device                                                                      |
 
 ### `SynapticaMemory(input_size, num_slots, *, ...)`
 

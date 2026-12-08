@@ -118,7 +118,7 @@ def dedup_anchors(
     if kk == 1 or (jth <= 0.0 and gap <= 0 and not query_spans):
         return list(items[:kk])
 
-    span_cap = max(2, (kk + 1) // 2)
+    span_cap = max(1, kk // 2)
     best_sc = float(items[0][1])
     div_floor = 0.50 * best_sc
     picked: List[Tuple[int, float, int]] = []
@@ -192,6 +192,7 @@ def len_gate(lens: Optional[Tensor]) -> Optional[Tensor]:
 def kadane_diagonals(
     S: Tensor,
     *,
+    bridge_mask: Optional[Tensor] = None,
     return_index: bool = False,
 ) -> Tuple[Tensor, ...]:
     if S.dim() != 3:
@@ -208,6 +209,7 @@ def kadane_diagonals(
 
     cur = S.new_zeros(B, M)
     cur_len = torch.zeros((B, M), dtype=torch.long, device=dev)
+    cur_gap = torch.zeros((B, M), dtype=torch.long, device=dev) if bridge_mask is not None else None
     zero_f = S.new_zeros(B, M)
     zero_l = torch.zeros((B, M), dtype=torch.long, device=dev)
     if return_index:
@@ -220,11 +222,20 @@ def kadane_diagonals(
         if i == 0:
             cur = torch.where(pos, row, zero_f)
             cur_len = pos.to(torch.long)
+            if cur_gap is not None:
+                cur_gap = zero_l
         else:
             prev = F.pad(cur[:, :-1], (1, 0))
             prev_l = F.pad(cur_len[:, :-1], (1, 0))
-            cur = torch.where(pos, prev + row, zero_f)
-            cur_len = torch.where(pos, prev_l + 1, zero_l)
+            if bridge_mask is not None and cur_gap is not None:
+                prev_g = F.pad(cur_gap[:, :-1], (1, 0))
+                br = (~pos) & bridge_mask[:, i, :] & (prev > 0) & (prev_g < 2)
+                cur = torch.where(pos, prev + row, torch.where(br, prev, zero_f))
+                cur_len = torch.where(pos | br, prev_l + 1, zero_l)
+                cur_gap = torch.where(br, prev_g + 1, zero_l)
+            else:
+                cur = torch.where(pos, prev + row, zero_f)
+                cur_len = torch.where(pos, prev_l + 1, zero_l)
         rmax, rj = cur.max(dim=1)
         better = rmax > best
         best = torch.where(better, rmax, best)

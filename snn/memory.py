@@ -933,6 +933,13 @@ class SynapticaMemory:
         u_match = int(sorted_v_t.numel())
         seg_tokens = max(1, int(self._meta_seg_tokens))
         n_cand = len(cand_slots)
+        q_ids_t = torch.tensor(q_ids, dtype=torch.long)
+        q_conn = self.vocab_index.connector_mask(q_ids).clone()
+        if bad_ids:
+            for j, tid in enumerate(q_ids):
+                if tid in bad_ids:
+                    q_conn[j] = False
+        has_q_conn = bool(q_conn.any())
         all_sc: List[Tensor] = []
         all_ln: List[Tensor] = []
         all_i0: List[Tensor] = []
@@ -974,7 +981,14 @@ class SynapticaMemory:
             )
             sim = m_compact[:, col.reshape(-1)].reshape(nq_v, bsz, m_max).permute(1, 0, 2).contiguous()
             sim.masked_fill_(~c_valid[:, None, :], 0.0)
-            sc_b, ln_b, i0_b, _ = kadane_diagonals(sim, return_index=True)
+            b_mask: Optional[Tensor] = None
+            if has_q_conn:
+                b_mask = (
+                    q_conn[None, :, None]
+                    & (c_ids[:, None, :] == q_ids_t[None, :, None])
+                    & c_valid[:, None, :]
+                )
+            sc_b, ln_b, i0_b, _ = kadane_diagonals(sim, bridge_mask=b_mask, return_index=True)
             all_sc.append(sc_b)
             all_ln.append(ln_b)
             all_i0.append(i0_b)
