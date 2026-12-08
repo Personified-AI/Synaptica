@@ -387,9 +387,14 @@ class Synaptica:
             except Exception:
                 _hint = None
 
+            _q_freq = sp.get("freq")
+            if _q_freq is None and sp.get("token_ids") is not None:
+                _q_freq = self.memory.token_lens(sp["token_ids"])
+
             res = self.memory.ref_recall(
                 sp["tokens"],
                 matcher=matcher,
+                query_freq=_q_freq,
                 scope=prior_slots,
                 steps=int(self.cfg.seq_steps),
                 query_slot_hint=_hint,
@@ -1029,12 +1034,14 @@ class Synaptica:
             for i in range(len(spans)):
 
                 _a, _b = int(spans[i][0]), int(spans[i][1])
+                _seg_ids = blk[_a:_b]
                 _nv: Optional[int] = (
-                    int(sum(1 for _v in blk[_a:_b] if int(_v) != int(_pid)))
+                    int(sum(1 for _v in _seg_ids if int(_v) != int(_pid)))
                     if _pid is not None else None)
                 spots.append({
                     "tokens": patterns[i].reshape(-1, k),
                     "n_valid": _nv,
+                    "token_ids": _seg_ids,
                 })
 
             recalled, n_q, details = self._ref_recall_block(

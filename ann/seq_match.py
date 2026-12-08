@@ -152,8 +152,16 @@ class SeqMatcher:
             C = C.clamp_min(0.0)
         if th > 0.0:
             C.masked_fill_(~(C >= th), 0.0)
+        ga = len_gate(freq_a)
         gb = len_gate(freq_b)
-        if gb is not None:
+        if ga is not None and gb is not None:
+            C = C * torch.minimum(
+                ga.reshape(-1, 1).to(C.device),
+                gb.reshape(1, -1).to(C.device),
+            )
+        elif ga is not None:
+            C = C * ga.reshape(-1, 1).to(C.device)
+        elif gb is not None:
             C = C * gb.reshape(1, -1).to(C.device)
         return C
 
@@ -316,8 +324,15 @@ class SeqMatcher:
             (None if cand_ids is None else id(cand_ids)),
         )
         _mhit = self._sp_cache.get(_mkey)
-        if _mhit is not None and self._sp_key_ok(_mhit, query_feat, feats):
+        if _mhit is not None and self._sp_key_ok(_mhit, query_feat, feats, freq_q):
             return _mhit[0], _mhit[1], _mhit[2]
+
+        gq_v = len_gate(freq_q)
+        if gq_v is not None:
+            gq_v = gq_v.reshape(-1)
+            if int(gq_v.numel()) < _nq_v:
+                raise ValueError(f"freq_q 长度 {int(gq_v.numel())} 小于有效查询长度 {_nq_v}")
+            gq_v = gq_v[:_nq_v].to(device=qp.device, dtype=qp.dtype)
 
         if cand_ids is not None and bad_ids:
             for _b, _ids in enumerate(cand_ids):
@@ -344,8 +359,12 @@ class SeqMatcher:
                 similarities.masked_fill_(~(similarities >= self.theta), 0.0)
             else:
                 similarities.clamp_min_(0.0)
-            if gb_pad is not None:
+            if gq_v is not None and gb_pad is not None:
+                similarities.mul_(torch.minimum(gq_v[None, :, None], gb_pad[start:end, None, :]))
+            elif gb_pad is not None:
                 similarities.mul_(gb_pad[start:end, None, :])
+            elif gq_v is not None:
+                similarities.mul_(gq_v[None, :, None])
             similarities.masked_fill_(~mask[start:end, None, :], 0.0)
             if excluded is not None and start <= excluded < end:
                 similarities[excluded - start].zero_()
@@ -356,12 +375,14 @@ class SeqMatcher:
 
         if len(self._sp_cache) >= int(self._sp_max):
             self._sp_cache.clear()
-        self._sp_cache[_mkey] = (slots, scores, lens, query_feat, list(feats))
+        self._sp_cache[_mkey] = (slots, scores, lens, query_feat, list(feats), freq_q)
         return slots, scores, lens
 
     @staticmethod
-    def _sp_key_ok(entry, query_feat, feats) -> bool:
+    def _sp_key_ok(entry, query_feat, feats, freq_q=None) -> bool:
         if entry[3] is not query_feat:
+            return False
+        if len(entry) > 5 and entry[5] is not freq_q:
             return False
         refs = entry[4]
         if len(refs) != len(feats):

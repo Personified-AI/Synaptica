@@ -10,8 +10,10 @@ Providing an associative long-term memory and context expansion system for LLMs,
 [中文](README.md) | English
 
 > [!TIP]
-> This repository contains only the basic Synaptica structure.
-> In a production environment, you will likely (almost certainly) need to make engineering modifications and optimisations to adapt it to your needs and make it work better!
+> This repository contains only a basic implementation of Synaptica.
+> It should not be regarded as a general-purpose framework that is ready to use out of the box.
+> In a production environment, you will likely (almost certainly) need to make engineering modifications and optimisations to it, such as adding auxiliary matching weights or mechanisms like diffusion recall.
+> This will ensure it is ultimately tailored to your needs and performs even better!
 
 ## Quick Start
 

@@ -1018,6 +1018,12 @@ class SynapticaMemory:
                 if kdim == t_dims:
                     if nq == 0 or nq_v == 0:
                         return None
+                    gq_v = len_gate(freq_q)
+                    if gq_v is not None:
+                        gq_v = gq_v.reshape(-1)
+                        if int(gq_v.numel()) < nq_v:
+                            raise ValueError(f"freq_q 长度 {int(gq_v.numel())} 小于有效查询长度 {nq_v}")
+                        gq_v = gq_v[:nq_v].to(device=qp.device, dtype=qp.dtype)
                     batch_step = 4096
                     n_pool = int(pool_arr.size)
                     all_scores: List[Tensor] = []
@@ -1044,7 +1050,10 @@ class SynapticaMemory:
                                 sim.masked_fill_(~(sim >= theta), 0.0)
                             else:
                                 sim.clamp_min_(0.0)
-                            sim.mul_(gb_m[s0:s1, None, :])
+                            if gq_v is not None:
+                                sim.mul_(torch.minimum(gq_v[None, :, None], gb_m[s0:s1, None, :]))
+                            else:
+                                sim.mul_(gb_m[s0:s1, None, :])
                             sim.masked_fill_(~valid_m[s0:s1, None, :], 0.0)
                             rowmax[s0:s1] = sim.amax(dim=2)
                             del sim
