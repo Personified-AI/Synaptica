@@ -997,7 +997,24 @@ class SynapticaMemory:
         lens_cat = torch.cat(all_ln, dim=0)
         i0_cat = torch.cat(all_i0, dim=0)
         keep_k = min(max(0, int(k)), int(scores_cat.numel()))
-        tops = topk_newest_ties(scores_cat, cand_slots, lens_cat, keep_k) if keep_k > 0 else []
+        if keep_k > 0:
+            cand_map: Dict[int, Tuple[int, float, int]] = {
+                int(t[0]): t for t in topk_newest_ties(scores_cat, cand_slots, lens_cat, keep_k)
+            }
+            if keep_k >= 16 and nq_v > 1:
+                per_pos_k = min(32, keep_k)
+                pos_mask_all = scores_cat > 0.0
+                for q_pos in range(nq_v):
+                    m_p = pos_mask_all & (i0_cat == q_pos)
+                    if not bool(m_p.any()):
+                        continue
+                    p_idx = torch.nonzero(m_p, as_tuple=False).flatten()
+                    p_slots = [cand_slots[i] for i in p_idx.tolist()]
+                    for t in topk_newest_ties(scores_cat[p_idx], p_slots, lens_cat[p_idx], min(per_pos_k, len(p_slots))):
+                        cand_map.setdefault(int(t[0]), t)
+            tops = merge_topk_newest_ties(list(cand_map.values()), len(cand_map))
+        else:
+            tops = []
         top_set = {int(t[0]) for t in tops}
         if top_set:
             i0_list = i0_cat.tolist()
@@ -1299,7 +1316,7 @@ class SynapticaMemory:
         else:
             want_k = int(ref_anchor_k) if int(ref_anchor_k) > 1 else 1
             use_dedup = want_k > 1 and (float(anchor_dedup_jaccard) > 0.0 or int(anchor_min_gap) > 0)
-            scan_k = max(want_k * 24, 128) if use_dedup else want_k
+            scan_k = max(want_k * 64, 256) if use_dedup else want_k
             self._last_query_spans = {}
             _scan = self._recall_pool_ranked(
                 _q_tok,

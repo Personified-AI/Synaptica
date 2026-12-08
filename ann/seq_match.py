@@ -118,9 +118,9 @@ def dedup_anchors(
     if kk == 1 or (jth <= 0.0 and gap <= 0 and not query_spans):
         return list(items[:kk])
 
-    span_cap = max(1, kk // 2)
+    span_cap = max(2, (kk + 1) // 2)
     best_sc = float(items[0][1])
-    div_floor = 0.50 * best_sc
+    div_floor = 0.35 * best_sc
     picked: List[Tuple[int, float, int]] = []
     picked_sets: List[set] = []
     picked_spans: List[Tuple[int, int]] = []

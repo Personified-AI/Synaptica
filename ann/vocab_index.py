@@ -24,7 +24,8 @@ __all__ = [
     "morph_units",
 ]
 
-FORMAT_VERSION = "synaptica-vocab-index/2"
+_CONNECTOR_CHARS = frozenset({"-", "_", "/", ":", "'", "\u2019", "="})
+FORMAT_VERSION = "synaptica-vocab-index/4"
 _PROCESS_CACHE: "OrderedDict[str, VocabIndex]" = OrderedDict()
 _PROCESS_CACHE_MAX = 4
 
@@ -263,6 +264,7 @@ class VocabIndex:
                     and ("\n" not in p)
                     and ("\r" not in p)
                     and (m == 0.0)
+                    and (len(p.strip()) == 1 and p.strip() in _CONNECTOR_CHARS)
                     for p, m in zip(pieces, m_units)
                 ],
                 dtype=np.bool_,
@@ -309,7 +311,9 @@ class VocabIndex:
         if int(valid_tids.numel()) > 0:
             n_val = int(valid_tids.numel())
             ref_n = min(int(c.hub_ref_size), n_val)
-            ref_sel = valid_tids[torch.randperm(n_val, generator=gen)[:ref_n]]
+            valid_mask_t = torch.from_numpy(valid_mask_np)
+            perm_ref = torch.randperm(v, generator=gen)
+            ref_sel = perm_ref[valid_mask_t[perm_ref]][:ref_n]
             ref_mat = e_iso_f16.index_select(0, ref_sel).float()
 
             top_k = min(int(c.hub_top_k), ref_n)
@@ -428,7 +432,15 @@ class VocabIndex:
                 p = _decode_single_piece(tok, tid)
                 s = clean_alnum(p)
                 m = morph_units(p)
-                if p and ("\ufffd" not in p) and ("\n" not in p) and ("\r" not in p) and m == 0.0:
+                if (
+                    p
+                    and ("\ufffd" not in p)
+                    and ("\n" not in p)
+                    and ("\r" not in p)
+                    and m == 0.0
+                    and len(p.strip()) == 1
+                    and p.strip() in _CONNECTOR_CHARS
+                ):
                     new_conns[idx] = True
             else:
                 s = ""
@@ -856,41 +868,38 @@ class LexiconPostingIndex:
                 if is_seed and gvi >= eff_seed_min and sim_v >= eff_min_sim:
                     _collect_posting(vtid, max_per_seed)
 
-        # Intersect postings of contiguous multi-token sub-seed spans (e.g. split digits "54977" or compound subwords)
         r0 = 0
         while r0 < nq:
-            if not pos_exact_tids[r0]:
+            if not pos_exact_tids[r0] or float(gq_list[r0]) >= eff_seed_min:
                 r0 += 1
                 continue
             r1 = r0 + 1
-            while r1 < nq and pos_exact_tids[r1]:
+            while r1 < nq and pos_exact_tids[r1] and float(gq_list[r1]) < eff_seed_min:
                 r1 += 1
-            if r1 - r0 >= 2:
-                span_g = [float(gq_list[j]) for j in range(r0, r1)]
-                if any(g < eff_seed_min for g in span_g) and sum(span_g) >= eff_seed_min:
-                    pos_arrays: List[np.ndarray] = []
-                    possible = True
-                    for j in range(r0, r1):
-                        sub_arrs = [a for vt in pos_exact_tids[j] if (a := _posting_slice_np(vt)) is not None]
-                        if not sub_arrs:
-                            possible = False
+            if r1 - r0 >= 2 and sum(float(gq_list[j]) for j in range(r0, r1)) >= eff_seed_min:
+                pos_arrays: List[np.ndarray] = []
+                possible = True
+                for j in range(r0, r1):
+                    sub_arrs = [a for vt in pos_exact_tids[j] if (a := _posting_slice_np(vt)) is not None]
+                    if not sub_arrs:
+                        possible = False
+                        break
+                    pos_arrays.append(sub_arrs[0] if len(sub_arrs) == 1 else np.unique(np.concatenate(sub_arrs)))
+                if possible and len(pos_arrays) >= 2:
+                    pos_arrays.sort(key=lambda a: int(a.size))
+                    acc = pos_arrays[0]
+                    for nxt in pos_arrays[1:]:
+                        if acc.size == 0:
                             break
-                        pos_arrays.append(sub_arrs[0] if len(sub_arrs) == 1 else np.unique(np.concatenate(sub_arrs)))
-                    if possible and len(pos_arrays) >= 2:
-                        pos_arrays.sort(key=lambda a: int(a.size))
-                        acc = pos_arrays[0]
-                        for nxt in pos_arrays[1:]:
-                            if acc.size == 0:
-                                break
-                            acc = np.intersect1d(acc, nxt, assume_unique=True)
-                        if acc.size > 0:
-                            tail = acc[-max_per_seed:] if max_per_seed > 0 else acc
-                            if allowed_slots is not None:
-                                for s in tail.tolist():
-                                    if int(s) in allowed_slots:
-                                        cand_set.add(int(s))
-                            else:
-                                cand_set.update(int(s) for s in tail.tolist())
+                        acc = np.intersect1d(acc, nxt, assume_unique=True)
+                    if acc.size > 0:
+                        tail = acc[-max_per_seed:] if max_per_seed > 0 else acc
+                        if allowed_slots is not None:
+                            for s in tail.tolist():
+                                if int(s) in allowed_slots:
+                                    cand_set.add(int(s))
+                        else:
+                            cand_set.update(int(s) for s in tail.tolist())
             r0 = r1
 
         if not cand_set:
