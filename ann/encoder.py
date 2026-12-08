@@ -1,32 +1,26 @@
-
 from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Dict, Mapping, NamedTuple, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterable, Mapping, NamedTuple, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
-from torch.nn import functional as F
 
-from .pulse import PulseCode, PulseConfig
+from .vocab_index import VocabIndex, VocabIndexConfig, _extract_static_embedding_weight
 
 __all__ = ["SynapticaEncoder", "SegmentShape", "mean_pool"]
 
-_STATE_FORMAT = "synaptica-encoder/1"
+_STATE_FORMAT = "synaptica-encoder/2"
+_LEGACY_STATE_FORMAT = "synaptica-encoder/1"
+
 
 class SegmentShape(NamedTuple):
-
     segment_tokens: int
     token_dims: int
     num_neurons: int
 
-def _require_state_fields(state: Mapping[str, Any]) -> None:
-    if not isinstance(state, Mapping):
-        raise TypeError(f"编码器存档应为 dict，收到 {type(state).__name__}")
-    missing = [k for k in ("format", "config", "projection") if k not in state]
-    if missing:
-        raise ValueError(f"编码器存档缺少字段 {missing}，需要 'format' / 'config' / 'projection'")
 
 def mean_pool(hidden: Tensor, mask: Optional[Tensor] = None) -> Tensor:
     h = torch.as_tensor(hidden).float()
@@ -44,7 +38,9 @@ def mean_pool(hidden: Tensor, mask: Optional[Tensor] = None) -> Tensor:
         out = (h * w.unsqueeze(-1)).sum(1) / w.sum(1, keepdim=True).clamp_min(1.0)
     return out[0] if squeeze else out
 
+
 class SynapticaEncoder:
+    CONFIG_FIELDS: Tuple[str, ...] = ("hidden_size", "num_neurons", "segment_tokens", "seed")
 
     def __init__(
         self,
@@ -54,6 +50,7 @@ class SynapticaEncoder:
         segment_tokens: int = 64,
         seed: int = 20240315,
         device: Optional[torch.device] = None,
+        vocab_cfg: Optional[VocabIndexConfig] = None,
     ) -> None:
         if int(hidden_size) <= 0 or int(num_neurons) <= 0:
             raise ValueError("hidden_size 与 num_neurons 必须是正整数")
@@ -67,11 +64,10 @@ class SynapticaEncoder:
         self.num_neurons = int(num_neurons)
         self.segment_tokens = int(segment_tokens)
         self.tokens_per_pattern = int(segment_tokens)
+        self.seed = int(seed)
         self.device = torch.device(device or "cpu")
-        self.pulse = PulseCode(PulseConfig(
-            num_neurons=self.num_neurons, code_dim=self.hidden_size,
-            seed=int(seed)))
-        self.to(self.device)
+        self.vocab_cfg = vocab_cfg or VocabIndexConfig(seed=int(seed))
+        self.vocab_index: Optional[VocabIndex] = None
 
     @property
     def code_dim(self) -> int:
@@ -81,15 +77,12 @@ class SynapticaEncoder:
     def token_dims(self) -> int:
         return self.num_neurons // self.segment_tokens
 
-    CONFIG_FIELDS: Tuple[str, ...] = (
-        "hidden_size", "num_neurons", "segment_tokens", "seed")
-
     def config_dict(self) -> Dict[str, Any]:
         return {
             "hidden_size": int(self.hidden_size),
             "num_neurons": int(self.num_neurons),
             "segment_tokens": int(self.segment_tokens),
-            "seed": int(self.pulse.cfg.seed),
+            "seed": int(self.seed),
         }
 
     @classmethod
@@ -99,9 +92,6 @@ class SynapticaEncoder:
         missing = [f for f in cls.CONFIG_FIELDS if f not in config]
         if missing:
             raise ValueError(f"编码器配置缺少字段 {missing}，需要 {list(cls.CONFIG_FIELDS)}")
-        unknown = [k for k in config if k not in cls.CONFIG_FIELDS]
-        if unknown:
-            raise ValueError(f"编码器配置含未知字段 {unknown}，本版本只有 {list(cls.CONFIG_FIELDS)}")
         return {
             "hidden_size": int(config["hidden_size"]),
             "num_neurons": int(config["num_neurons"]),
@@ -111,77 +101,90 @@ class SynapticaEncoder:
 
     @classmethod
     def config_fingerprint_from(cls, config: Mapping[str, Any]) -> str:
-        canonical = json.dumps(cls._normalize_config(config), sort_keys=True,
-                               separators=(",", ":"), ensure_ascii=False)
+        canonical = json.dumps(
+            cls._normalize_config(config),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def config_fingerprint(self) -> str:
+        if self.vocab_index is not None and not self.vocab_index.is_dynamic:
+            return self.vocab_index.fingerprint
         return self.config_fingerprint_from(self.config_dict())
 
     def segment_shape(self) -> SegmentShape:
-        return SegmentShape(segment_tokens=int(self.segment_tokens),
-                            token_dims=int(self.token_dims),
-                            num_neurons=int(self.num_neurons))
+        return SegmentShape(
+            segment_tokens=int(self.segment_tokens),
+            token_dims=int(self.token_dims),
+            num_neurons=int(self.num_neurons),
+        )
 
-    @torch.no_grad()
-    def token_features(self, token_embeddings: Tensor) -> Tensor:
-        tok = torch.as_tensor(token_embeddings, dtype=torch.float32).to(self.device)
-        if tok.dim() != 2:
-            raise ValueError(f"token_features 期望 (T, H)，收到 {tuple(tok.shape)}")
-        if int(tok.shape[1]) != self.hidden_size:
-            raise ValueError(
-                f"token 嵌入维度 {int(tok.shape[1])} 与 hidden_size={self.hidden_size} 不一致"
+    def bind_backend(
+        self,
+        backend: Any,
+        *,
+        cache_dir: Optional[Union[str, Path]] = None,
+        special_token_ids: Optional[Iterable[int]] = None,
+    ) -> VocabIndex:
+        emb_w = _extract_static_embedding_weight(backend)
+        if (
+            emb_w is None
+            and self.vocab_index is not None
+            and self.vocab_index.is_dynamic
+            and self.vocab_index._dynamic_backend is backend
+        ):
+            return self.vocab_index
+        if emb_w is not None and self.vocab_index is not None and not self.vocab_index.is_dynamic:
+            fp = VocabIndex.compute_fingerprint(
+                emb_w,
+                self.vocab_cfg,
+                tokenizer=getattr(backend, "tokenizer", None),
             )
-        T = int(tok.shape[0])
-        if T > self.segment_tokens:
-            raise ValueError(f"段内 {T} 个 token 超过 segment_tokens={self.segment_tokens}")
-        k = self.token_dims
+            if self.vocab_index.fingerprint == fp:
+                return self.vocab_index
 
-        P = self.pulse.projection[:k]
-        x = F.normalize(tok, p=2, dim=-1, eps=1e-6).to(P.dtype)
-        return F.linear(x, P)
+        idx = VocabIndex.from_backend(
+            backend,
+            cfg=self.vocab_cfg,
+            cache_dir=cache_dir,
+            special_token_ids=special_token_ids,
+        )
+        self.vocab_index = idx
+        if idx.hidden_size > 0 and not idx.is_dynamic:
+            self.hidden_size = int(idx.hidden_size)
+        return idx
 
-    @torch.no_grad()
-    def encode_tokens(self, token_embeddings: Tensor) -> Tensor:
-        f = self.token_features(token_embeddings)
-        kk = int(getattr(self.pulse.cfg, "token_topk", 8))
-        if kk <= 0 or kk >= int(f.shape[-1]):
-            return (f - f.mean(dim=-1, keepdim=True) > 0).to(f.dtype)
-        idx = f.topk(kk, dim=-1).indices
-        out = torch.zeros_like(f)
-        out.scatter_(-1, idx, 1.0)
-        return out
+    def ram_bytes(self) -> int:
+        return 0 if self.vocab_index is None else int(self.vocab_index.ram_bytes())
 
-    def to(self, device: torch.device) -> "SynapticaEncoder":
+    def to(self, device: Union[str, torch.device]) -> "SynapticaEncoder":
         self.device = torch.device(device)
-        self.pulse.to(self.device)
         return self
-
-    @property
-    def projection(self) -> Tensor:
-        return self.pulse.projection
 
     def state_dict(self) -> Dict[str, Any]:
         return {
             "format": _STATE_FORMAT,
             "config": self.config_dict(),
-            "projection": self.pulse.export_projection(),
         }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> "SynapticaEncoder":
-        _require_state_fields(state)
-        if state["format"] != _STATE_FORMAT:
-            raise ValueError(f"编码器存档格式 {state['format']!r} 不是 {_STATE_FORMAT!r}")
+        if not isinstance(state, Mapping) or "format" not in state or "config" not in state:
+            raise ValueError("编码器存档缺少 'format' 或 'config' 字段")
+        fmt = state["format"]
+        if fmt not in (_STATE_FORMAT, _LEGACY_STATE_FORMAT):
+            raise ValueError(f"不支持的编码器存档格式：{fmt!r}")
         saved = self._normalize_config(state["config"])
-        mine = self._normalize_config(self.config_dict())
-        if saved != mine:
-            diff = "；".join(f"{f}: 存档 {saved[f]!r} vs 当前 {mine[f]!r}"
-                            for f in self.CONFIG_FIELDS if saved[f] != mine[f])
-            raise ValueError(f"存档的编码器配置与当前不一致：{diff}")
-        self.pulse.load_projection(state["projection"])
+        if int(saved["segment_tokens"]) != int(self.segment_tokens):
+            raise ValueError(
+                f"存档 segment_tokens={saved['segment_tokens']} 与当前 {self.segment_tokens} 不一致"
+            )
         return self
 
     def __repr__(self) -> str:
-        return (f"SynapticaEncoder(hidden_size={self.hidden_size}, "
-                f"num_neurons={self.num_neurons}, "
-                f"segment_tokens={self.segment_tokens})")
+        return (
+            f"SynapticaEncoder(hidden_size={self.hidden_size}, "
+            f"num_neurons={self.num_neurons}, "
+            f"segment_tokens={self.segment_tokens})"
+        )

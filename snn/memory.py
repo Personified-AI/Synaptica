@@ -2,48 +2,32 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import hashlib
 import math
 import os
 from array import array
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import torch
 from torch import Tensor
 
-from ..ann.seq_match import SeqMatcher, kadane_rows, len_gate
+from ..ann.seq_match import (
+    SeqMatcher,
+    dedup_anchors,
+    kadane_diagonals,
+    len_gate,
+    merge_topk_newest_ties,
+    topk_newest_ties,
+)
+from ..ann.vocab_index import LexiconPostingIndex, VocabIndex
 from .node import LateralConfig, LateralState, SynapticaNode
 from .store import SegmentStore, as_token_ids
 
 __all__ = ["RecallResult", "WriteStats", "PatternPrep", "SynapticaMemory"]
 
-_BIT_W = (1, 2, 4, 8, 16, 32, 64, 128)
 _POOL_CHUNK = 8192
-
-
-def _pack_bits(bits: Tensor) -> Tensor:
-    if bits.device.type == "cpu" and bits.dtype == torch.bool:
-        packed = np.packbits(bits.numpy(), bitorder="little")
-        return torch.from_numpy(packed)
-    b = bits.to(torch.int64).reshape(-1)
-    pad = (-int(b.numel())) % 8
-    if pad:
-        b = torch.cat([b, torch.zeros(pad, dtype=torch.int64)])
-    b = b.reshape(-1, 8)
-    w = torch.tensor(_BIT_W, dtype=torch.int64)
-    return (b * w).sum(dim=1).to(torch.uint8)
-
-
-def _unpack_bits(packed: Tensor, n: int) -> Tensor:
-    if packed.device.type == "cpu":
-        raw = packed.contiguous().numpy().view(np.uint8).reshape(-1)
-        out = np.unpackbits(raw, bitorder="little")[: int(n)]
-        return torch.from_numpy(out).to(torch.float32)
-    col = packed.to(torch.int64).reshape(-1, 1)
-    shifts = torch.arange(8, dtype=torch.int64)
-    out = ((col >> shifts) & 1).reshape(-1)[: int(n)]
-    return out.to(torch.float32)
 
 
 def _sparse_add(ai: Tensor, av: Tensor, bi: Tensor,
@@ -115,7 +99,7 @@ class SynapticaMemory:
         self.segment_store = store
         self.file: Optional[Any] = None
         self._file_ids: Dict[int, List[int]] = {}
-        self._file_pending: Dict[int, bytes] = {}
+        self._file_dirty: Set[int] = set()
 
         self.max_cached_segments = int(max_cached_segments)
         self._cache_order: OrderedDict[int, None] = OrderedDict()
@@ -142,12 +126,12 @@ class SynapticaMemory:
         self.pattern_len: int = 0
 
         self._token_dims: int = 0
-
-        self._pattern_cache: Dict[int, Tuple[int, Any, float, int, Any]] = {}
         self._slot_ver: Dict[int, int] = {}
 
         self.segment_encoder: Optional[Any] = None
         self.encoder_fp: str = ""
+        self.vocab_index: Optional[VocabIndex] = None
+        self._lex_index: Optional[LexiconPostingIndex] = None
 
         self.pad_token_id: Optional[int] = None
 
@@ -169,14 +153,12 @@ class SynapticaMemory:
         self._c_pool_aux: Dict[Any, Tuple[List[Any], List[Any], set]] = {}
 
         self._slot_cursor: int = 0
-        self._slab_cap: int = 0
-        self._slab_packed_bytes: int = 0
-        self._slab_seg_tokens: int = 0
-        self._slab_packed: np.ndarray = np.empty((0, 0), dtype=np.uint8)
-        self._slab_scale: np.ndarray = np.empty((0,), dtype=np.float32)
-        self._slab_valid: np.ndarray = np.empty((0, 0), dtype=np.bool_)
-        self._slab_gb: np.ndarray = np.empty((0, 0), dtype=np.float32)
-        self._slab_ready: np.ndarray = np.empty((0,), dtype=np.bool_)
+        self._meta_cap: int = 0
+        self._meta_seg_tokens: int = 64
+        self._meta_ids: np.ndarray = np.empty((0, 0), dtype=np.int32)
+        self._meta_valid: np.ndarray = np.empty((0, 0), dtype=np.bool_)
+        self._meta_ready: np.ndarray = np.empty((0,), dtype=np.bool_)
+        self._last_query_spans: Dict[int, Tuple[int, int]] = {}
 
         if path is not None:
             self._open_file(str(path))
@@ -202,7 +184,9 @@ class SynapticaMemory:
                     np.frombuffer(raw_au, dtype=np.float32).copy()
                 ).to(self.node.mem.device)
         self._slot_cursor = 0
-        self._slab_cap = 0
+        self._meta_cap = 0
+        if self._lex_index is not None:
+            self._lex_index.clear()
         n = int(mf.num_slots)
         if n > 0:
             self.ensure_slots(n)
@@ -237,20 +221,26 @@ class SynapticaMemory:
         self._bump()
 
     def check_encoder(self, fingerprint: str) -> None:
-        want = str(self.encoder_fp or "")
-        got = str(fingerprint or "")
-        if want and got and want != got:
-            raise ValueError(f"记忆文件的编码器指纹不一致：存档 {want} vs 当前 {got}")
+        if fingerprint:
+            self.encoder_fp = str(fingerprint)
+
+    def bind_vocab_index(self, vocab_index: VocabIndex, *, segment_tokens: int = 64) -> None:
+        self.vocab_index = vocab_index
+        self._meta_seg_tokens = max(1, int(segment_tokens))
+        self._lex_index = LexiconPostingIndex(vocab_index)
+        self._meta_cap = 0
 
     def save(self, path: Optional[str] = None, **meta: Any) -> int:
         if self.file is None:
             if path is None:
                 raise RuntimeError("未配置文件：构造时传 path，或调用 save(path=...)")
             self._open_file(str(path))
-        for slot, raw in list(self._file_pending.items()):
-            sid = int(slot)
-            self.file.append_segment(sid, self._file_ids.get(sid, []), raw)
-        self._file_pending.clear()
+        for sid in sorted(self._file_dirty):
+            ids = self._file_ids.get(int(sid), [])
+            if ids:
+                self.file.append_segment(int(sid), ids, None)
+        self._file_dirty.clear()
+        self._file_ids.clear()
 
         lat = self.node.lateral
         if lat is None:
@@ -296,16 +286,17 @@ class SynapticaMemory:
 
     def ram_bytes(self) -> int:
         total = 0
-        if int(getattr(self, "_slab_cap", 0)) > 0:
-            cap = int(self._slab_cap)
-            pb = int(getattr(self, "_slab_packed_bytes", 1024))
-            st = int(getattr(self, "_slab_seg_tokens", 64))
-            total += cap * (pb + 4 + st + st * 4 + 1)
+        if int(getattr(self, "_meta_cap", 0)) > 0:
+            cap = int(self._meta_cap)
+            st = int(getattr(self, "_meta_seg_tokens", 64))
+            total += cap * (st * 5 + 1)
+        if self._lex_index is not None:
+            for arr in self._lex_index.postings.values():
+                total += len(arr) * 4 + 64
         for arr in self.payloads.values():
             total += len(arr) * 4
         for lst in self._file_ids.values():
             total += len(lst) * 8
-        total += len(self._file_pending) * 1024
         lat = self.node.lateral
         if lat is not None:
             total += int(lat.index.numel()) * 8 + int(lat.values.numel()) * 4
@@ -319,14 +310,14 @@ class SynapticaMemory:
         from .memfile import MemoryFile
 
         target = str(path) if path is not None else (
-            str(self.file.path) if self.file is not None else str(self._file_path or "")
+            str(self.file.path) if self.file is not None else ""
         )
         if not target:
             raise RuntimeError("未配置文件：构造时传 path，或调用 compact(path=...)")
         enc_fp = str(meta.get("encoder", "") or self.encoder_fp or "")
         before_bytes = os.path.getsize(target) if os.path.isfile(target) else 0
 
-        if self._file_pending or self.file is None:
+        if self._file_dirty or self.file is None:
             self.save(target, encoder=enc_fp)
 
         slots = sorted(int(s) for s in self.stored_slots())
@@ -340,19 +331,7 @@ class SynapticaMemory:
                 ids = self.segment_token_ids(sid) or []
                 if not ids:
                     continue
-                bmp: Optional[bytes] = self._file_pending.get(sid)
-                if bmp is None and self.file is not None:
-                    raw_b = self.file.bitmap(sid)
-                    if raw_b is not None:
-                        bmp = bytes(raw_b)
-                    del raw_b
-                if bmp is None:
-                    pat = self._cached_pattern(sid)
-                    if pat is not None:
-                        bmp = bytes(self._pack_pattern_bitmap(pat))
-                if bmp is not None:
-                    fresh.append_segment(sid, [int(x) for x in ids], bmp)
-                del bmp
+                fresh.append_segment(sid, [int(x) for x in ids], None)
 
             lat = self.node.lateral
             if lat is None:
@@ -395,7 +374,7 @@ class SynapticaMemory:
         os.replace(tmp_path, target)
         self._file_path = target
         self.file = MemoryFile.open(target)
-        self._file_pending.clear()
+        self._file_dirty.clear()
         self._file_ids.clear()
         self._bump()
         after_bytes = os.path.getsize(target) if os.path.isfile(target) else 0
@@ -623,11 +602,14 @@ class SynapticaMemory:
         }
 
         self._cache_order = OrderedDict.fromkeys(sorted(self.payloads))
-        self._pattern_cache.clear()
         self._pattern_index.clear()
         self._slot_ver.clear()
         self._slot_cursor = 0
-        self._slab_cap = 0
+        self._meta_cap = 0
+        if self._lex_index is not None:
+            self._lex_index.clear()
+        for sl, arr in self.payloads.items():
+            self.index_ids(arr, int(sl))
         self.embedding_dim = int(state["embedding_dim"])
         self.token_dim = int(state["token_dim"])
         self.pattern_len = int(state.get("pattern_len", 0))
@@ -652,11 +634,8 @@ class SynapticaMemory:
 
     def store(self, payload: Any, index: Optional[int] = None, *,
               pattern: Optional[Tensor] = None) -> int:
-
-        if index is not None:
-            self._pattern_cache.pop(int(index), None)
-            if 0 <= int(index) < int(self._slab_cap):
-                self._slab_ready[int(index)] = False
+        if index is not None and 0 <= int(index) < int(self._meta_cap):
+            self._meta_ready[int(index)] = False
         idx = self.store_payload_only(payload, index, pattern=pattern)
         ids = self.segment_token_ids(idx) or []
         if ids:
@@ -665,50 +644,35 @@ class SynapticaMemory:
 
     def store_payload_only(self, payload: Any, index: Optional[int] = None, *,
                            pattern: Optional[Tensor] = None) -> int:
-
+        _ = pattern
         _auto_slot = index is None
+        ids = self._as_token_ids(payload)
+        if _auto_slot and ids:
+            _hit = self.find_by_ids(ids)
+            if _hit is not None:
+                self.n_pattern_hits = int(getattr(self, "n_pattern_hits", 0)) + 1
+                return int(_hit)
         if index is None:
             index = self._next_free_slot()
         index = int(index)
         if index < 0:
             raise ValueError(f"槽号不能为负：{index}")
         if index >= self.num_slots:
-
             self.ensure_slots(index + 1)
-        ids = self._as_token_ids(payload)
 
-        _new_pattern = None
-        if _auto_slot:
-            try:
-
-                if pattern is None:
-                    _new_pattern = self._encode(ids)[1]
-                else:
-                    _new_pattern = torch.as_tensor(pattern).reshape(-1)
-                _hit = self.find_by_pattern(_new_pattern)
-            except Exception as _exc:
-
-                self.n_pattern_encode_errors = int(
-                    getattr(self, "n_pattern_encode_errors", 0)) + 1
-                if not getattr(self, "_pattern_encode_error_note", None):
-                    self._pattern_encode_error_note = (
-                        f"{type(_exc).__name__}: {_exc}")
-                _new_pattern, _hit = None, None
-            if _hit is not None:
-                self.n_pattern_hits = int(getattr(self, "n_pattern_hits", 0)) + 1
-
-                return int(_hit)
         if self.file is not None:
             self._file_ids[index] = [int(x) for x in ids]
-            _bmp = self._pack_pattern_bitmap(_new_pattern)
-            if _bmp is not None:
-                self._file_pending[index] = _bmp
+            self._file_dirty.add(index)
         else:
             self.payloads[index] = array("i", (int(x) for x in ids))
         self._slot_ver[index] = int(self._slot_ver.get(index, 0)) + 1
+        if 0 <= index < int(self._meta_cap):
+            self._meta_ready[index] = False
+        if self._lex_index is not None and index in self._lex_index.slot_tokens:
+            self._lex_index.remove_slot(index)
         self._touch_cache(index)
-        if _new_pattern is not None:
-            self.index_pattern(_new_pattern, int(index))
+        if ids:
+            self.index_ids(ids, int(index))
         if self.segment_store is not None:
             self.segment_store.append(index, ids)
 
@@ -762,69 +726,20 @@ class SynapticaMemory:
         ids = self.segment_token_ids(slot)
         if not ids:
             return None
-        k = self.token_dims
-        if k <= 0:
-            raise RuntimeError("token_dims 未确定：注入编码器时须先建立段长与模式维度的整除关系")
-        pat = self._cached_pattern(slot)
-        if pat is None:
+        if self.vocab_index is not None:
+            self.vocab_index.ensure_tokens(ids)
+            v = self.vocab_index.vocab_size
+            idx = torch.as_tensor([int(t) for t in ids], dtype=torch.long).clamp(0, max(0, v - 1))
+            return self.vocab_index.e_iso_f16.index_select(0, idx).float()
+        if self.segment_encoder is not None:
+            k = self.token_dims
+            if k <= 0:
+                raise RuntimeError("token_dims 未确定")
             pat = self._encode(ids)[1]
+            need = len(ids) * int(k)
+            return pat[:need].reshape(len(ids), int(k))
+        return None
 
-        n_tok = len(ids)
-        need = n_tok * int(k)
-        if int(pat.numel()) < need:
-            raise ValueError(
-                f"从模式取 {n_tok} 个 token 的特征需要 {need} 维，"
-                f"模式只有 {int(pat.numel())} 维"
-            )
-        return pat[:need].reshape(n_tok, int(k))
-
-    def _pack_pattern_bitmap(self, pat: Optional[Tensor]) -> Optional[bytes]:
-        if pat is None:
-            return None
-        bits = torch.as_tensor(pat).reshape(-1) != 0
-        packed = _pack_bits(bits)
-        raw = packed.contiguous().numpy().tobytes()
-        if len(raw) < 1024:
-            raw = raw + b"\x00" * (1024 - len(raw))
-        return raw[:1024]
-
-    def _cached_pattern(self, slot: int) -> Optional[Tensor]:
-        if self.file is not None:
-            pend_raw = self._file_pending.get(int(slot))
-            raw = np.frombuffer(pend_raw, dtype=np.uint8) if pend_raw is not None else self.file.bitmap(int(slot))
-            if raw is not None:
-                n = int(self.pattern_len) or 8192
-                packed = torch.from_numpy(np.asarray(raw, dtype=np.uint8).copy())
-                bits = _unpack_bits(packed, n)
-                scale = float(bits.sum().item())
-                return bits / (scale if scale >= 1.0 else 1.0)
-        hit = self._pattern_cache.get(int(slot))
-        if hit is None:
-            return None
-        ver, packed, scale, n, dense = hit
-        if int(self._slot_ver.get(int(slot), 0)) != ver:
-            return None
-        if dense is not None:
-            return dense
-        return _unpack_bits(packed, n) / scale
-
-    def _remember_pattern(self, slot: int, ids: Sequence[int], pattern: Tensor) -> None:
-        dense = pattern.detach().to("cpu").float().reshape(-1).clone()
-        n = int(dense.numel())
-        bits = dense != 0
-        scale = float(bits.sum().item())
-        if scale < 1.0:
-            scale = 1.0
-        packed = _pack_bits(bits)
-        recon = bits.to(torch.float32) / scale
-        keep = None if torch.equal(recon, dense) else dense
-        self._pattern_cache[int(slot)] = (
-            int(self._slot_ver.get(int(slot), 0)),
-            packed,
-            scale,
-            n,
-            keep,
-        )
     @property
     def token_dims(self) -> int:
         return int(self._token_dims)
@@ -842,38 +757,34 @@ class SynapticaMemory:
             raise ValueError(
                 f"编码器分区不自洽：num_neurons={n} ≠ segment_tokens={seg} × token_dims={k}"
             )
-        if self.pattern_len and n != self.pattern_len:
-            raise ValueError(f"编码器模式维度 {n} 与存档记录的 pattern_len={self.pattern_len} 不符")
-        if self._token_dims and k != self._token_dims:
-            wrote_seg = self.pattern_len // self._token_dims if self._token_dims else 0
-            raise ValueError(f"编码器每 token 维度 {k} 与存档记录的 token_dims={self._token_dims} 不符")
         self.segment_encoder = encoder_fn
-
         self.pattern_len = int(n)
         self.set_token_dims(k)
-
-        self._rebuild_pattern_cache()
-
-    def _rebuild_pattern_cache(self) -> int:
-        if int(self._token_dims) <= 0:
-            return 0
-        n = 0
-        for slot in self.stored_segments():
-            ids = self.segment_token_ids(slot) or []
-            if not ids or self._cached_pattern(slot) is not None:
-                continue
-
-            pat = self.prepare(self._encode(ids)[1])
-            self._remember_pattern(slot, ids, pat)
-            n += 1
-        return n
+        self._meta_seg_tokens = seg
 
     def token_lens(self, token_ids: Sequence[int]) -> Tensor:
+        if self.vocab_index is not None:
+            return self.vocab_index.token_gates(token_ids) * 5.0
         _fn = getattr(self, "token_len_fn", None)
         if _fn is None:
             return torch.full((len(token_ids),), 8.0, dtype=torch.float32)
         return torch.tensor([float(x) for x in _fn([int(t) for t in token_ids])],
                             dtype=torch.float32)
+
+    def slot_semantic_tokens(self, slot: int) -> set:
+        sl = int(slot)
+        if self._lex_index is not None:
+            if sl >= int(self._meta_cap) or not bool(self._meta_ready[sl]):
+                self._populate_meta_slots([sl])
+            return set(self._lex_index.slot_tokens.get(sl, ()))
+        ids = self.segment_token_ids(sl) or []
+        if not ids:
+            return set()
+        vlen_opt = self.valid_len(ids)
+        vlen = len(ids) if vlen_opt is None else min(len(ids), max(0, int(vlen_opt)))
+        bad_ids = set(int(x) for x in (getattr(self, "special_token_ids", None) or ()))
+        lens = self.token_lens(ids[:vlen]).tolist()
+        return {int(ids[j]) for j in range(vlen) if int(ids[j]) not in bad_ids and float(lens[j]) > 0.0}
 
     def _recall_pool_aux(self, pool: Sequence[int], scope: Optional[Sequence[int]]
                          ) -> Tuple[List[Any], List[Any], set]:
@@ -895,92 +806,196 @@ class SynapticaMemory:
         self._c_pool_aux[_key] = out
         return out
 
-    def _ensure_slab_capacity(self, min_cap: int, packed_bytes: int, seg_tokens: int) -> None:
-        if (
-            self._slab_cap > 0
-            and (self._slab_packed_bytes != packed_bytes or self._slab_seg_tokens != seg_tokens)
-        ):
-            self._slab_cap = 0
-        if self._slab_cap >= min_cap:
+    def _ensure_meta_capacity(self, min_cap: int, seg_tokens: int) -> None:
+        if self._meta_cap > 0 and self._meta_seg_tokens != seg_tokens:
+            self._meta_cap = 0
+        if self._meta_cap >= min_cap:
             return
-        new_cap = max(256, self._slab_cap * 2 if self._slab_cap > 0 else 256)
+        new_cap = max(256, self._meta_cap * 2 if self._meta_cap > 0 else 256)
         while new_cap < min_cap:
             new_cap *= 2
-        new_packed = np.zeros((new_cap, packed_bytes), dtype=np.uint8)
-        new_scale = np.ones((new_cap,), dtype=np.float32)
+        new_ids = np.zeros((new_cap, seg_tokens), dtype=np.int32)
         new_valid = np.zeros((new_cap, seg_tokens), dtype=np.bool_)
-        new_gb = np.ones((new_cap, seg_tokens), dtype=np.float32)
         new_ready = np.zeros((new_cap,), dtype=np.bool_)
-        if self._slab_cap > 0:
-            c = self._slab_cap
-            new_packed[:c] = self._slab_packed
-            new_scale[:c] = self._slab_scale
-            new_valid[:c] = self._slab_valid
-            new_gb[:c] = self._slab_gb
-            new_ready[:c] = self._slab_ready
-        self._slab_packed = new_packed
-        self._slab_scale = new_scale
-        self._slab_valid = new_valid
-        self._slab_gb = new_gb
-        self._slab_ready = new_ready
-        self._slab_packed_bytes = packed_bytes
-        self._slab_seg_tokens = seg_tokens
-        self._slab_cap = new_cap
+        if self._meta_cap > 0:
+            c = self._meta_cap
+            new_ids[:c] = self._meta_ids
+            new_valid[:c] = self._meta_valid
+            new_ready[:c] = self._meta_ready
+        self._meta_ids = new_ids
+        self._meta_valid = new_valid
+        self._meta_ready = new_ready
+        self._meta_seg_tokens = seg_tokens
+        self._meta_cap = new_cap
 
-    def _populate_slab_slots(self, indices: Sequence[int]) -> None:
+    def _populate_meta_slots(self, indices: Sequence[int]) -> None:
         if not indices:
             return
-        p_len = int(self.pattern_len)
-        t_dims = int(self._token_dims)
-        if p_len <= 0 or (p_len % 8) != 0 or t_dims <= 0 or (p_len % t_dims) != 0:
+        seg_tokens = max(1, int(self._meta_seg_tokens))
+        ordered = sorted({int(s) for s in indices if int(s) >= 0})
+        if not ordered:
             return
-        packed_bytes = p_len // 8
-        seg_tokens = p_len // t_dims
-        max_sl = max(int(s) for s in indices)
-        self._ensure_slab_capacity(max_sl + 1, packed_bytes, seg_tokens)
+        self._ensure_meta_capacity(ordered[-1] + 1, seg_tokens)
         bad_ids = set(int(x) for x in (getattr(self, "special_token_ids", None) or ()))
-        for sl_raw in indices:
-            sl = int(sl_raw)
+        for sl in ordered:
             ids = self.segment_token_ids(sl) or []
-            if len(ids) != seg_tokens:
-                self._slab_ready[sl] = False
+            if not ids:
+                self._meta_ready[sl] = False
+                if self._lex_index is not None:
+                    self._lex_index.remove_slot(sl)
                 continue
-            raw_u8: Optional[np.ndarray] = None
-            scale = 1.0
-            hit = self._pattern_cache.get(sl)
-            if hit is not None:
-                ver, packed, sc, n, dense = hit
-                if dense is None and int(n) == p_len and int(self._slot_ver.get(sl, 0)) == int(ver):
-                    raw_u8 = packed.contiguous().numpy().view(np.uint8)
-                    scale = float(sc)
-            elif self.file is not None and p_len == 8192:
-                pend_raw = self._file_pending.get(sl)
-                f_bmp = np.frombuffer(pend_raw, dtype=np.uint8) if pend_raw is not None else self.file.bitmap(sl)
-                if f_bmp is not None:
-                    raw_u8 = np.asarray(f_bmp, dtype=np.uint8)
-                    scale = max(1.0, float(np.unpackbits(raw_u8, bitorder="little")[:p_len].sum()))
-            if raw_u8 is None or int(raw_u8.size) != packed_bytes:
-                self._slab_ready[sl] = False
-                continue
-
-            self._slab_packed[sl] = raw_u8
-            self._slab_scale[sl] = scale
             vlen_opt = self.valid_len(ids)
-            vlen = seg_tokens if vlen_opt is None else min(seg_tokens, max(0, int(vlen_opt)))
-            vmask = np.zeros((seg_tokens,), dtype=np.bool_)
+            n_ids = len(ids)
+            vlen = n_ids if vlen_opt is None else min(n_ids, max(0, int(vlen_opt)))
+            vm = np.zeros((n_ids,), dtype=np.bool_)
             if vlen > 0:
-                vmask[:vlen] = True
+                vm[:vlen] = True
             if bad_ids:
                 for j, tid in enumerate(ids):
                     if int(tid) in bad_ids:
-                        vmask[j] = False
-            self._slab_valid[sl] = vmask
-            gb = len_gate(self.token_lens(ids))
-            if gb is not None:
-                self._slab_gb[sl] = gb.detach().cpu().numpy().reshape(seg_tokens)
+                        vm[j] = False
+            if n_ids == seg_tokens:
+                self._meta_ids[sl] = np.asarray(ids, dtype=np.int32)
+                self._meta_valid[sl] = vm
             else:
-                self._slab_gb[sl].fill(1.0)
-            self._slab_ready[sl] = True
+                self._meta_ids[sl].fill(0)
+                self._meta_valid[sl].fill(False)
+                c_n = min(n_ids, seg_tokens)
+                self._meta_ids[sl, :c_n] = np.asarray(ids[:c_n], dtype=np.int32)
+                self._meta_valid[sl, :c_n] = vm[:c_n]
+            if self._lex_index is not None:
+                self._lex_index.update_slot(sl, (ids[j] for j in range(n_ids) if vm[j]))
+            self._meta_ready[sl] = True
+
+    def _ensure_indexed(self, pool: Sequence[int]) -> None:
+        if not pool:
+            return
+        pool_arr = np.asarray(pool, dtype=np.int64)
+        max_p = int(pool_arr.max())
+        if max_p >= int(self._meta_cap) or not bool(self._meta_ready[pool_arr].all()):
+            missing = [
+                int(s) for s in pool_arr.tolist()
+                if int(s) >= int(self._meta_cap) or not bool(self._meta_ready[int(s)])
+            ]
+            self._populate_meta_slots(missing)
+
+    def _recall_by_ids(
+        self,
+        query_ids: Sequence[int],
+        pool: Sequence[int],
+        *,
+        k: int,
+        freq_q: Optional[Tensor] = None,
+        query_valid: Optional[int] = None,
+        slot_upper_bound: Optional[int] = None,
+        min_sim: Optional[float] = None,
+    ) -> Optional[Tuple[List[Tuple[int, float, int]], List[int], Tensor, Tensor]]:
+        if self.vocab_index is None or self._lex_index is None or not pool or not query_ids:
+            return None
+        nq_raw = len(query_ids)
+        nq_v = nq_raw if query_valid is None else max(0, min(int(query_valid), nq_raw))
+        if nq_v <= 0:
+            return None
+        q_ids = [int(x) for x in query_ids[:nq_v]]
+        self._ensure_indexed(pool)
+
+        if freq_q is not None:
+            gq_full = len_gate(freq_q)
+            if gq_full is None or int(gq_full.numel()) < nq_v:
+                raise ValueError(f"freq_q 长度小于有效查询长度 {nq_v}")
+            gq = gq_full.reshape(-1)[:nq_v].to(dtype=torch.float32, device="cpu").clone()
+        else:
+            gq = self.vocab_index.token_gates(q_ids).clone()
+        bad_ids = set(int(x) for x in (getattr(self, "special_token_ids", None) or ()))
+        if bad_ids:
+            for j, tid in enumerate(q_ids):
+                if tid in bad_ids:
+                    gq[j] = 0.0
+        if not bool((gq > 0.0).any()):
+            return ([], [], torch.zeros(0, dtype=torch.float32), torch.zeros(0, dtype=torch.long))
+
+        all_segs = self.stored_segments()
+        allowed: Optional[Set[int]] = None
+        if len(pool) < len(all_segs):
+            allowed = {int(s) for s in pool}
+
+        cand_slots, sorted_v_t, m_compact = self._lex_index.query_candidates_and_table(
+            q_ids,
+            gq,
+            allowed_slots=allowed,
+            slot_upper_bound=slot_upper_bound,
+            fallback_pool=pool,
+            min_sim=min_sim,
+        )
+        if not cand_slots or sorted_v_t is None or m_compact is None:
+            return ([], [], torch.zeros(0, dtype=torch.float32), torch.zeros(0, dtype=torch.long))
+
+        u_match = int(sorted_v_t.numel())
+        seg_tokens = max(1, int(self._meta_seg_tokens))
+        n_cand = len(cand_slots)
+        all_sc: List[Tensor] = []
+        all_ln: List[Tensor] = []
+        all_i0: List[Tensor] = []
+        batch_step = 4096
+
+        for c0 in range(0, n_cand, batch_step):
+            sub_slots = cand_slots[c0 : c0 + batch_step]
+            sub_arr = np.asarray(sub_slots, dtype=np.int64)
+            if int(sub_arr[-1]) < int(self._meta_cap) and bool(self._meta_ready[sub_arr].all()):
+                bsz = int(sub_arr.size)
+                m_max = seg_tokens
+                c_ids = torch.from_numpy(self._meta_ids[sub_arr]).to(torch.long)
+                c_valid = torch.from_numpy(self._meta_valid[sub_arr])
+            else:
+                bsz = len(sub_slots)
+                raw_ids_batch = [self.segment_token_ids(s) or [] for s in sub_slots]
+                m_max = max(1, max((len(x) for x in raw_ids_batch), default=seg_tokens))
+                c_ids = torch.zeros((bsz, m_max), dtype=torch.long)
+                c_valid = torch.zeros((bsz, m_max), dtype=torch.bool)
+                for b, (sl, r_ids) in enumerate(zip(sub_slots, raw_ids_batch)):
+                    ln_r = len(r_ids)
+                    if ln_r == 0:
+                        continue
+                    c_ids[b, :ln_r] = torch.tensor(r_ids, dtype=torch.long)
+                    vlen_opt = self.valid_len(r_ids)
+                    vl = ln_r if vlen_opt is None else min(ln_r, max(0, int(vlen_opt)))
+                    if vl > 0:
+                        c_valid[b, :vl] = True
+                    if bad_ids:
+                        for j, tid in enumerate(r_ids[:vl]):
+                            if int(tid) in bad_ids:
+                                c_valid[b, j] = False
+
+            pos = torch.searchsorted(sorted_v_t, c_ids).clamp_(max=u_match - 1)
+            col = torch.where(
+                sorted_v_t[pos] == c_ids,
+                pos,
+                torch.full_like(pos, u_match),
+            )
+            sim = m_compact[:, col.reshape(-1)].reshape(nq_v, bsz, m_max).permute(1, 0, 2).contiguous()
+            sim.masked_fill_(~c_valid[:, None, :], 0.0)
+            sc_b, ln_b, i0_b, _ = kadane_diagonals(sim, return_index=True)
+            all_sc.append(sc_b)
+            all_ln.append(ln_b)
+            all_i0.append(i0_b)
+
+        scores_cat = torch.cat(all_sc, dim=0)
+        lens_cat = torch.cat(all_ln, dim=0)
+        i0_cat = torch.cat(all_i0, dim=0)
+        keep_k = min(max(0, int(k)), int(scores_cat.numel()))
+        tops = topk_newest_ties(scores_cat, cand_slots, lens_cat, keep_k) if keep_k > 0 else []
+        top_set = {int(t[0]) for t in tops}
+        if top_set:
+            i0_list = i0_cat.tolist()
+            ln_list = lens_cat.tolist()
+            self._last_query_spans = {
+                int(sl): (int(i0_list[idx]), int(i0_list[idx] + ln_list[idx]))
+                for idx, sl in enumerate(cand_slots)
+                if int(sl) in top_set and int(ln_list[idx]) > 0 and int(i0_list[idx]) >= 0
+            }
+        else:
+            self._last_query_spans = {}
+        return (tops, cand_slots, scores_cat, lens_cat)
 
     def _recall_pool_ranked(
         self,
@@ -992,97 +1007,20 @@ class SynapticaMemory:
         freq_q: Optional[Tensor] = None,
         query_valid: Optional[int] = None,
         scope: Optional[Sequence[int]] = None,
+        query_ids: Optional[Sequence[int]] = None,
+        slot_upper_bound: Optional[int] = None,
     ) -> Optional[Tuple[List[Tuple[int, float, int]], List[int], Tensor, Tensor]]:
-        p_len = int(self.pattern_len)
-        t_dims = int(self._token_dims)
-        if pool and p_len > 0 and (p_len % 8) == 0 and t_dims > 0 and (p_len % t_dims) == 0:
-            pool_arr = np.asarray(pool, dtype=np.int64)
-            max_p = int(pool_arr.max())
-            if max_p >= int(self._slab_cap) or not bool(self._slab_ready[pool_arr].all()):
-                missing = [
-                    int(s) for s in pool_arr.tolist()
-                    if int(s) >= int(self._slab_cap) or not bool(self._slab_ready[int(s)])
-                ]
-                need_enc = [s for s in missing if self._cached_pattern(s) is None]
-                if need_enc and self.segment_encoder is not None:
-                    for s in need_enc:
-                        ids_s = self.segment_token_ids(s) or []
-                        if ids_s:
-                            self._remember_pattern(s, ids_s, self.prepare(self._encode(ids_s)[1]))
-                self._populate_slab_slots(missing)
-            if max_p < int(self._slab_cap) and bool(self._slab_ready[pool_arr].all()):
-                qp = matcher._prep(query_tokens)
-                nq, kdim = int(qp.shape[0]), int(qp.shape[1])
-                seg_tokens = p_len // t_dims
-                nq_v = nq if query_valid is None else max(0, min(int(query_valid), nq))
-                if kdim == t_dims:
-                    if nq == 0 or nq_v == 0:
-                        return None
-                    gq_v = len_gate(freq_q)
-                    if gq_v is not None:
-                        gq_v = gq_v.reshape(-1)
-                        if int(gq_v.numel()) < nq_v:
-                            raise ValueError(f"freq_q 长度 {int(gq_v.numel())} 小于有效查询长度 {nq_v}")
-                        gq_v = gq_v[:nq_v].to(device=qp.device, dtype=qp.dtype)
-                    batch_step = 4096
-                    n_pool = int(pool_arr.size)
-                    all_scores: List[Tensor] = []
-                    all_lens: List[Tensor] = []
-                    theta = float(matcher.theta)
-                    for i0 in range(0, n_pool, batch_step):
-                        idx_chunk = pool_arr[i0 : i0 + batch_step]
-                        bsz = int(idx_chunk.size)
-                        bits_u8 = np.unpackbits(self._slab_packed[idx_chunk], axis=1, bitorder="little")
-                        pats = torch.from_numpy(bits_u8).to(torch.float32)
-                        pats.div_(torch.from_numpy(self._slab_scale[idx_chunk]).view(bsz, 1))
-                        cols = pats.view(bsz, seg_tokens, kdim)
-                        if matcher.normalize:
-                            cols = cols / cols.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-                        valid_m = torch.from_numpy(self._slab_valid[idx_chunk])
-                        gb_m = torch.from_numpy(self._slab_gb[idx_chunk])
-                        rowmax = qp.new_empty(bsz, nq_v)
-                        sub_chunk = max(1, (8 * 1024 * 1024) // max(1, nq_v * seg_tokens))
-                        for s0 in range(0, bsz, sub_chunk):
-                            s1 = min(bsz, s0 + sub_chunk)
-                            rows = qp[:nq_v].expand(s1 - s0, -1, -1)
-                            sim = torch.bmm(rows, cols[s0:s1].transpose(1, 2))
-                            if theta > 0.0:
-                                sim.masked_fill_(~(sim >= theta), 0.0)
-                            else:
-                                sim.clamp_min_(0.0)
-                            if gq_v is not None:
-                                sim.mul_(torch.minimum(gq_v[None, :, None], gb_m[s0:s1, None, :]))
-                            else:
-                                sim.mul_(gb_m[s0:s1, None, :])
-                            sim.masked_fill_(~valid_m[s0:s1, None, :], 0.0)
-                            rowmax[s0:s1] = sim.amax(dim=2)
-                            del sim
-                        sc_c, ln_c = kadane_rows(rowmax)
-                        all_scores.append(sc_c)
-                        all_lens.append(ln_c)
-                    scores_cat = torch.cat(all_scores, dim=0)
-                    lens_cat = torch.cat(all_lens, dim=0)
-                    slots_list = [int(x) for x in pool_arr.tolist()]
-                    keep_k = min(max(0, int(k)), int(scores_cat.numel()))
-                    tops: List[Tuple[int, float, int]] = []
-                    if keep_k > 0:
-                        step_k = max(1, int(_POOL_CHUNK))
-                        if n_pool <= step_k:
-                            vals, idxs = torch.topk(scores_cat, keep_k)
-                            tops = [
-                                (slots_list[int(b)], float(vals[j]), int(lens_cat[int(b)]))
-                                for j, b in enumerate(idxs.tolist())
-                            ]
-                        else:
-                            for c0 in range(0, n_pool, step_k):
-                                sub_s = scores_cat[c0 : min(n_pool, c0 + step_k)]
-                                kk = min(keep_k, int(sub_s.numel()))
-                                vals, idxs = torch.topk(sub_s, kk)
-                                for j, b in enumerate(idxs.tolist()):
-                                    tops.append((slots_list[c0 + int(b)], float(vals[j]), int(lens_cat[c0 + int(b)])))
-                            tops.sort(key=lambda t: -t[1])
-                            tops = tops[:keep_k]
-                    return (tops, slots_list, scores_cat, lens_cat)
+        if query_ids is not None and self.vocab_index is not None:
+            _msim = float(matcher.theta) if float(matcher.theta) > 0.4001 else None
+            return self._recall_by_ids(
+                query_ids,
+                pool,
+                k=k,
+                freq_q=freq_q,
+                query_valid=query_valid,
+                slot_upper_bound=slot_upper_bound,
+                min_sim=_msim,
+            )
 
         _cand_valid, _cand_ids, _bad_ids = self._recall_pool_aux(pool, scope)
         _tops: List[Tuple[int, float, int]] = []
@@ -1115,14 +1053,11 @@ class SynapticaMemory:
             _lens.append(_cln)
             _kk = min(max(0, int(k)), int(_csc.numel()))
             if _kk > 0:
-                _vals, _idx = torch.topk(_csc, _kk)
-                _tops.extend((int(_csl[int(_b)]), float(_vals[_j]), int(_cln[int(_b)]))
-                             for _j, _b in enumerate(_idx.tolist()))
+                _tops.extend(topk_newest_ties(_csc, _csl, _cln, _kk))
         _keep = min(max(0, int(k)), len(_tops))
         if len(pool) <= _step:
             return (_tops[:_keep], _slots, torch.cat(_scores), torch.cat(_lens))
-        _tops.sort(key=lambda _a: -_a[1])
-        return (_tops[:_keep], _slots, torch.cat(_scores), torch.cat(_lens))
+        return (merge_topk_newest_ties(_tops, _keep), _slots, torch.cat(_scores), torch.cat(_lens))
 
     @property
     def _segment_token_ids(self) -> Dict[int, List[int]]:
@@ -1155,23 +1090,52 @@ class SynapticaMemory:
         return [int(x) for x in p]
 
     def segment_pattern(self, slot: int) -> Optional[Tensor]:
-        ids = self.segment_token_ids(slot)
-        if not ids:
-            return None
-        pat = self._cached_pattern(int(slot))
-        if pat is None:
+        toks = self.segment_tokens(slot)
+        return None if toks is None else toks.reshape(-1)
 
-            pat = self.prepare(self._encode(ids)[1])
-        return pat
+    @staticmethod
+    def ids_key(ids: Sequence[int]) -> int:
+        raw = array("i", (int(x) for x in ids)).tobytes()
+        return int.from_bytes(hashlib.blake2b(raw, digest_size=8).digest(), "little")
+
+    def find_by_ids(self, ids: Sequence[int]) -> Optional[int]:
+        seq = [int(x) for x in ids]
+        if not seq:
+            return None
+        key = self.ids_key(seq)
+        slot: Optional[int] = None
+        if self.file is not None:
+            slot = self.file.lookup(key)
+        else:
+            slot = self._pattern_index.get(key)
+            if slot is not None and slot not in self.payloads:
+                del self._pattern_index[key]
+                return None
+        if slot is None:
+            return None
+        existing = self.segment_token_ids(int(slot))
+        if existing is None or existing != seq:
+            return None
+        return int(slot)
+
+    def index_ids(self, ids: Sequence[int], slot: int) -> None:
+        seq = [int(x) for x in ids]
+        if not seq:
+            return
+        key = self.ids_key(seq)
+        if self.file is not None:
+            self.file.add_key(key, int(slot))
+            return
+        self._pattern_index[key] = int(slot)
 
     @staticmethod
     def pattern_key(pat) -> int:
-        import hashlib
-
-        t = pat.detach().to("cpu", torch.float32).contiguous()
-        return int.from_bytes(hashlib.md5(t.numpy()).digest()[:8], "little")
+        t = torch.as_tensor(pat).detach().to("cpu", torch.float32).contiguous()
+        return int.from_bytes(hashlib.md5(t.numpy().tobytes()).digest()[:8], "little")
 
     def find_by_pattern(self, pat) -> Optional[int]:
+        if pat is None or int(torch.as_tensor(pat).numel()) == 0:
+            return None
         key = self.pattern_key(pat)
         if self.file is not None:
             return self.file.lookup(key)
@@ -1179,12 +1143,13 @@ class SynapticaMemory:
         if slot is None:
             return None
         if slot not in self.payloads:
-
             del self._pattern_index[key]
             return None
         return int(slot)
 
     def index_pattern(self, pat, slot: int) -> None:
+        if pat is None or int(torch.as_tensor(pat).numel()) == 0:
+            return
         if self.file is not None:
             self.file.add_key(self.pattern_key(pat), int(slot))
             return
@@ -1267,15 +1232,18 @@ class SynapticaMemory:
     @torch.no_grad()
     def ref_recall(
         self,
-        query_tokens: Tensor,
+        query_tokens: Optional[Tensor] = None,
         *,
         matcher: SeqMatcher,
+        query_ids: Optional[Sequence[int]] = None,
         query_freq: Optional[Tensor] = None,
         scope: Optional[Sequence[int]] = None,
         steps: int = 1,
         gate_keep: float = 1.0,
         query_valid: Optional[int] = None,
         ref_anchor_k: int = 1,
+        anchor_dedup_jaccard: float = 0.20,
+        anchor_min_gap: int = 0,
         force_anchor: Optional[Tuple[int, float, int]] = None,
         query_slot_hint: Optional[int] = None,
         slot_upper_bound: Optional[int] = None,
@@ -1291,34 +1259,59 @@ class SynapticaMemory:
         }
 
         _traversed: list = []
-        pool = self.stored_segments()
-        if scope is not None:
+        all_segs = self.stored_segments()
+        if scope is not None and len(scope) < len(all_segs):
             allow = {int(s) for s in scope}
-            pool = [s for s in pool if s in allow]
+            pool = [s for s in all_segs if s in allow]
+        else:
+            pool = all_segs
         if not pool:
             out["n_miss"] = 1
             return out
 
         matcher.score_device = None
+        _q_tok = query_tokens if query_tokens is not None else torch.zeros((0, 1), dtype=torch.float32)
 
         _scan: Optional[Tuple[
             List[Tuple[int, float, int]], List[int], Tensor, Tensor]] = None
 
         if query_slot_hint is not None:
-
             _h = int(query_slot_hint)
             _hl = self.valid_len(self.segment_token_ids(_h)) if (
                 self.segment_token_ids(_h) is not None) else 0
-            _anchors = [(_h, 1.0, int(_hl))]
+            _anchors = [(_h, 1.0, int(_hl or 0))]
         elif force_anchor is not None:
             _anchors = [(int(force_anchor[0]), float(force_anchor[1]), int(force_anchor[2]))]
         else:
+            want_k = int(ref_anchor_k) if int(ref_anchor_k) > 1 else 1
+            use_dedup = want_k > 1 and (float(anchor_dedup_jaccard) > 0.0 or int(anchor_min_gap) > 0)
+            scan_k = max(want_k * 24, 128) if use_dedup else want_k
+            self._last_query_spans = {}
             _scan = self._recall_pool_ranked(
-                query_tokens, pool, matcher=matcher,
-                k=(int(ref_anchor_k) if int(ref_anchor_k) > 1 else 1),
-                freq_q=query_freq, query_valid=query_valid, scope=scope)
-            _anchors = [] if _scan is None else [
-                a for a in _scan[0] if float(a[1]) > 0.0]
+                _q_tok,
+                pool,
+                matcher=matcher,
+                k=scan_k,
+                freq_q=query_freq,
+                query_valid=query_valid,
+                scope=scope,
+                query_ids=query_ids,
+                slot_upper_bound=slot_upper_bound,
+            )
+            _pos_anchors = [] if _scan is None else [
+                a for a in _scan[0] if float(a[1]) > 0.0
+            ]
+            if use_dedup and len(_pos_anchors) > 1:
+                _anchors = dedup_anchors(
+                    _pos_anchors,
+                    self.slot_semantic_tokens,
+                    want_k,
+                    jaccard_threshold=float(anchor_dedup_jaccard),
+                    min_slot_gap=int(anchor_min_gap),
+                    query_spans=self._last_query_spans or None,
+                )
+            else:
+                _anchors = _pos_anchors[:want_k]
         if not _anchors:
             out["n_miss"] = 1
             return out
@@ -1332,43 +1325,51 @@ class SynapticaMemory:
 
         _slot_gain = None
         _kz = float(getattr(self.lateral_cfg, "pfc_z_coef", 0.0))
-        if _kz > 0.0 and len(_anchors) > 0:
-            if _scan is None:
-                _scan = self._recall_pool_ranked(
-                    query_tokens, pool, matcher=matcher, k=1,
-                    freq_q=query_freq, query_valid=query_valid, scope=scope)
-            if _scan is not None:
-                _sl, _sc, _ln = _scan[1], _scan[2], _scan[3]
-                _sl = [int(x) for x in _sl]
-                _sc = torch.as_tensor(_sc, dtype=torch.float32)
-                _ln = torch.as_tensor(_ln, dtype=torch.float32)
-                _keep = (_ln > 0)
-                _vals = torch.where(_keep, _sc, torch.zeros_like(_sc))
-                if bool(_keep.any()):
-                    _mu = float(_vals[_keep].mean())
-                    _sd = float(_vals[_keep].std(unbiased=False))
-                    if _sd > 0.0:
-                        _z = (_vals - _mu) / _sd
-                        _g = torch.exp(_kz * _z).clamp(0.2, 5.0)
-                        _slot_gain = torch.ones(
-                            int(self.num_slots), dtype=_g.dtype, device=_g.device)
-                        for _b, _s_ix in enumerate(_sl):
-                            if 0 <= _s_ix < int(self.num_slots):
-                                _slot_gain[_s_ix] = _g[_b]
-        _res_lat = self.recall_lateral(
-            seed_slots=[int(_a[0]) for _a in _anchors],
-            slot_gain=_slot_gain,
-            steps=int(steps),
-            fire_theta=(None if _lf_theta is None else float(_lf_theta)),
-
-            slot_upper_bound=slot_upper_bound,
-        )
-        _lat_scores = list(getattr(_res_lat, "scores", None) or [])
-        for _i2, _sl in enumerate(getattr(_res_lat, "order", None) or []):
-            _k2 = int(_sl)
-            _w = float(_lat_scores[_i2]) if _i2 < len(_lat_scores) else 1.0
-            if _k2 not in _cw or _w > _cw[_k2]:
-                _cw[_k2] = _w
+        if int(steps) > 0:
+            if _kz > 0.0 and len(_anchors) > 0:
+                if _scan is None:
+                    _scan = self._recall_pool_ranked(
+                        _q_tok,
+                        pool,
+                        matcher=matcher,
+                        k=1,
+                        freq_q=query_freq,
+                        query_valid=query_valid,
+                        scope=scope,
+                        query_ids=query_ids,
+                        slot_upper_bound=slot_upper_bound,
+                    )
+                if _scan is not None:
+                    _sl, _sc, _ln = _scan[1], _scan[2], _scan[3]
+                    _sl = [int(x) for x in _sl]
+                    _sc = torch.as_tensor(_sc, dtype=torch.float32)
+                    _ln = torch.as_tensor(_ln, dtype=torch.float32)
+                    _keep = (_ln > 0)
+                    _vals = torch.where(_keep, _sc, torch.zeros_like(_sc))
+                    if bool(_keep.any()):
+                        _mu = float(_vals[_keep].mean())
+                        _sd = float(_vals[_keep].std(unbiased=False))
+                        if _sd > 0.0:
+                            _z = (_vals - _mu) / _sd
+                            _g = torch.exp(_kz * _z).clamp(0.2, 5.0)
+                            _slot_gain = torch.ones(
+                                int(self.num_slots), dtype=_g.dtype, device=_g.device)
+                            for _b, _s_ix in enumerate(_sl):
+                                if 0 <= _s_ix < int(self.num_slots):
+                                    _slot_gain[_s_ix] = _g[_b]
+            _res_lat = self.recall_lateral(
+                seed_slots=[int(_a[0]) for _a in _anchors],
+                slot_gain=_slot_gain,
+                steps=int(steps),
+                fire_theta=(None if _lf_theta is None else float(_lf_theta)),
+                slot_upper_bound=slot_upper_bound,
+            )
+            _lat_scores = list(getattr(_res_lat, "scores", None) or [])
+            for _i2, _sl in enumerate(getattr(_res_lat, "order", None) or []):
+                _k2 = int(_sl)
+                _w = float(_lat_scores[_i2]) if _i2 < len(_lat_scores) else 1.0
+                if _k2 not in _cw or _w > _cw[_k2]:
+                    _cw[_k2] = _w
         carriers = sorted(_cw.items(), key=lambda kv: (-kv[1], kv[0]))
 
         for _c_slot, _c_w in carriers:
@@ -1399,18 +1400,22 @@ class SynapticaMemory:
             return out
 
         if not carriers:
-
-            out["n_no_edge"] = 1
-            out["recalled"] = [int(ref_slot)]
-            out["used_carriers"] = [int(ref_slot)]
-            out["scores"] = {int(ref_slot): float(ref_score)}
+            if int(steps) > 0:
+                out["n_no_edge"] = 1
+                out["recalled"] = [int(ref_slot)]
+                out["used_carriers"] = [int(ref_slot)]
+                out["scores"] = {int(ref_slot): float(ref_score)}
+            else:
+                anc_slots = sorted({int(a[0]) for a in _anchors})
+                out["recalled"] = anc_slots
+                out["used_carriers"] = anc_slots
+                out["scores"] = {int(a[0]): float(a[1]) for a in _anchors}
             return out
 
         scored: Dict[int, float] = {}
 
         for ref1_slot, _w in carriers:
-            toks = self.segment_tokens(ref1_slot)
-            if toks is None:
+            if not self.segment_token_ids(ref1_slot):
                 continue
             out["carriers"].append(int(ref1_slot))
 
@@ -1475,24 +1480,18 @@ class SynapticaMemory:
     @torch.no_grad()
     def remember_slot_patterns(
         self,
-        patterns: Sequence[Tensor],
+        patterns: Sequence[Any],
         indices: Sequence[int],
     ) -> int:
         idx = [int(i) for i in indices]
         if not idx:
             return 0
-        if len(idx) != len(patterns):
+        if patterns and len(idx) != len(patterns):
             raise ValueError(f"patterns 与 indices 长度不一致：{len(patterns)} vs {len(idx)}")
         if max(idx) >= self.num_slots:
             self.ensure_slots(max(idx) + 1)
-        pats = [self.prepare(p) for p in patterns]
-        for _i, _sl in enumerate(idx):
-            _ids = self.segment_token_ids(_sl) or []
-            if _ids:
-                self._remember_pattern(_sl, _ids, pats[_i])
-        self._populate_slab_slots(idx)
+        self._populate_meta_slots(idx)
         self.node.reset()
-
         self._bump()
         return len(idx)
 

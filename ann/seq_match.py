@@ -1,19 +1,246 @@
 from __future__ import annotations
 
+import unicodedata
 from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 _LEN_GATE_L0 = 5.0
 _POOL_SCORE_ELEMENTS = 8 * 1024 * 1024
-__all__ = ["SeqMatcher", "kadane_rows", "len_gate"]
+_TIE_TOL = 1e-5
+__all__ = [
+    "SeqMatcher",
+    "dedup_anchors",
+    "kadane_diagonals",
+    "kadane_rows",
+    "len_gate",
+    "merge_topk_newest_ties",
+    "token_effective_len",
+    "topk_newest_ties",
+]
+
+
+def merge_topk_newest_ties(
+    items: Sequence[Tuple[int, float, int]],
+    k: int,
+    *,
+    tol: float = _TIE_TOL,
+) -> List[Tuple[int, float, int]]:
+    kk = min(max(0, int(k)), len(items))
+    if kk <= 0:
+        return []
+    ordered = sorted(items, key=lambda x: (-float(x[1]), -int(x[0])))
+    if tol <= 0.0 or len(ordered) <= 1:
+        return ordered[:kk]
+    out: List[Tuple[int, float, int]] = []
+    cluster: List[Tuple[int, float, int]] = [ordered[0]]
+    anchor = float(ordered[0][1])
+    for it in ordered[1:]:
+        sc = float(it[1])
+        if anchor - sc <= tol:
+            cluster.append(it)
+            continue
+        if len(cluster) > 1:
+            cluster.sort(key=lambda x: (-int(x[0]), -float(x[1])))
+        out.extend(cluster)
+        if len(out) >= kk:
+            return out[:kk]
+        cluster = [it]
+        anchor = sc
+    if len(cluster) > 1:
+        cluster.sort(key=lambda x: (-int(x[0]), -float(x[1])))
+    out.extend(cluster)
+    return out[:kk]
+
+
+def topk_newest_ties(
+    scores: Tensor,
+    slots: Sequence[int],
+    lens: Tensor,
+    k: int,
+    *,
+    tol: float = _TIE_TOL,
+) -> List[Tuple[int, float, int]]:
+    n = int(scores.numel())
+    kk = min(max(0, int(k)), n)
+    if kk <= 0:
+        return []
+    sc_cpu = scores.detach().to(device="cpu", dtype=torch.float32)
+    ln_cpu = lens.detach().to(device="cpu")
+    vals, _ = torch.topk(sc_cpu, kk)
+    cut = float(vals[-1])
+    if cut > 0.0:
+        thresh = max(cut - tol, 1e-12) if tol > 0.0 else cut
+        band = torch.nonzero(sc_cpu >= thresh, as_tuple=False).flatten()
+        if int(band.numel()) <= 4096:
+            cands = [(int(slots[i]), float(sc_cpu[i]), int(ln_cpu[i])) for i in band.tolist()]
+            return merge_topk_newest_ties(cands, kk, tol=tol)
+        b_idx = band.tolist()
+        b_sc = sc_cpu[band].to(torch.float64)
+        b_sl = torch.tensor([int(slots[i]) for i in b_idx], dtype=torch.float64)
+        denom = float(b_sl.max().item()) + 1.0
+        q_sc = torch.round(b_sc / tol) if tol > 0.0 else b_sc
+        key = q_sc + b_sl / max(denom, 1.0)
+        _, rel = torch.topk(key, kk)
+        return [
+            (int(slots[b_idx[j]]), float(sc_cpu[b_idx[j]]), int(ln_cpu[b_idx[j]]))
+            for j in rel.tolist()
+        ]
+    pos = torch.nonzero(sc_cpu > 0.0, as_tuple=False).flatten().tolist()
+    pos_items = [(int(slots[i]), float(sc_cpu[i]), int(ln_cpu[i])) for i in pos]
+    out = merge_topk_newest_ties(pos_items, kk, tol=tol)
+    rem = kk - len(out)
+    if rem > 0:
+        nonpos = torch.nonzero(sc_cpu <= 0.0, as_tuple=False).flatten().tolist()
+        if nonpos:
+            np_items = [(int(slots[i]), float(sc_cpu[i]), int(ln_cpu[i])) for i in nonpos]
+            out.extend(merge_topk_newest_ties(np_items, rem, tol=tol))
+    return out[:kk]
+
+
+def dedup_anchors(
+    items: Sequence[Tuple[int, float, int]],
+    slot_tokens_fn: Any,
+    k: int,
+    *,
+    jaccard_threshold: float = 0.20,
+    min_slot_gap: int = 0,
+    query_spans: Optional[ Any] = None,
+) -> List[Tuple[int, float, int]]:
+    kk = max(0, int(k))
+    if kk == 0 or not items:
+        return []
+    gap = max(0, int(min_slot_gap))
+    jth = float(jaccard_threshold)
+    if kk == 1 or (jth <= 0.0 and gap <= 0 and not query_spans):
+        return list(items[:kk])
+
+    span_cap = max(2, (kk + 1) // 2)
+    best_sc = float(items[0][1])
+    div_floor = 0.50 * best_sc
+    picked: List[Tuple[int, float, int]] = []
+    picked_sets: List[set] = []
+    picked_spans: List[Tuple[int, int]] = []
+    deferred: List[Tuple[Tuple[int, float, int], set, Optional[Tuple[int, int]]]] = []
+
+    def _is_dup(sl: int, cur_set: set) -> bool:
+        if gap > 0 and any(abs(sl - int(p[0])) <= gap for p in picked):
+            return True
+        if jth > 0.0 and cur_set:
+            for ps in picked_sets:
+                if not ps:
+                    continue
+                u = len(cur_set | ps)
+                if u > 0 and (len(cur_set & ps) / u) >= jth:
+                    return True
+        return False
+
+    def _span_overlap_count(sp: Tuple[int, int]) -> int:
+        a0, a1 = sp
+        la = max(1, a1 - a0)
+        cnt = 0
+        for b0, b1 in picked_spans:
+            ov = min(a1, b1) - max(a0, b0)
+            if ov > 0 and (ov / float(min(la, max(1, b1 - b0)))) >= 0.5:
+                cnt += 1
+        return cnt
+
+    for it in items:
+        sl = int(it[0])
+        cur_set = set(slot_tokens_fn(sl)) if jth > 0.0 else set()
+        if _is_dup(sl, cur_set):
+            continue
+        q_sp = query_spans.get(sl) if query_spans else None
+        if q_sp is not None and _span_overlap_count(q_sp) >= span_cap:
+            deferred.append((it, cur_set, q_sp))
+            continue
+        if q_sp is not None and picked_spans and float(it[1]) < div_floor and deferred:
+            deferred.append((it, cur_set, q_sp))
+            continue
+        picked.append(it)
+        picked_sets.append(cur_set)
+        if q_sp is not None:
+            picked_spans.append(q_sp)
+        if len(picked) >= kk:
+            return picked
+
+    for it, cur_set, q_sp in deferred:
+        if len(picked) >= kk:
+            break
+        if _is_dup(int(it[0]), cur_set):
+            continue
+        picked.append(it)
+        picked_sets.append(cur_set)
+        if q_sp is not None:
+            picked_spans.append(q_sp)
+    return picked
+
+
+def token_effective_len(piece: str) -> int:
+    return sum(1 for ch in piece if unicodedata.category(ch)[0] in ("L", "N"))
+
 
 def len_gate(lens: Optional[Tensor]) -> Optional[Tensor]:
     if lens is None:
         return None
     return (lens.float() / _LEN_GATE_L0).clamp(max=1.0)
+
+
+def kadane_diagonals(
+    S: Tensor,
+    *,
+    return_index: bool = False,
+) -> Tuple[Tensor, ...]:
+    if S.dim() != 3:
+        raise ValueError(f"kadane_diagonals 需要三维张量 (B, Nq, M)，收到 {tuple(S.shape)}")
+    B, Nq, M = int(S.shape[0]), int(S.shape[1]), int(S.shape[2])
+    dev = S.device
+    best = S.new_zeros(B)
+    best_len = torch.zeros((B,), dtype=torch.long, device=dev)
+    if B == 0 or Nq == 0 or M == 0:
+        if return_index:
+            neg = torch.full((B,), -1, dtype=torch.long, device=dev)
+            return best, best_len, neg, neg.clone()
+        return best, best_len
+
+    cur = S.new_zeros(B, M)
+    cur_len = torch.zeros((B, M), dtype=torch.long, device=dev)
+    zero_f = S.new_zeros(B, M)
+    zero_l = torch.zeros((B, M), dtype=torch.long, device=dev)
+    if return_index:
+        best_ei = torch.full((B,), -1, dtype=torch.long, device=dev)
+        best_ej = torch.full((B,), -1, dtype=torch.long, device=dev)
+
+    for i in range(Nq):
+        row = S[:, i, :]
+        pos = row > 0
+        if i == 0:
+            cur = torch.where(pos, row, zero_f)
+            cur_len = pos.to(torch.long)
+        else:
+            prev = F.pad(cur[:, :-1], (1, 0))
+            prev_l = F.pad(cur_len[:, :-1], (1, 0))
+            cur = torch.where(pos, prev + row, zero_f)
+            cur_len = torch.where(pos, prev_l + 1, zero_l)
+        rmax, rj = cur.max(dim=1)
+        better = rmax > best
+        best = torch.where(better, rmax, best)
+        chosen_len = cur_len.gather(1, rj.unsqueeze(1)).squeeze(1)
+        best_len = torch.where(better, chosen_len, best_len)
+        if return_index:
+            best_ei = torch.where(better, torch.full_like(best_ei, i), best_ei)
+            best_ej = torch.where(better, rj, best_ej)
+
+    if return_index:
+        has_run = best_len > 0
+        neg = torch.full((B,), -1, dtype=torch.long, device=dev)
+        best_i0 = torch.where(has_run, best_ei - best_len + 1, neg)
+        best_j0 = torch.where(has_run, best_ej - best_len + 1, neg)
+        return best, best_len, best_i0, best_j0
+    return best, best_len
 
 
 def _positive_runs_cpu(x: np.ndarray, valid: Optional[np.ndarray], return_index: bool):
@@ -185,8 +412,9 @@ class SeqMatcher:
         freq_b: Optional[Tensor] = None,
     ) -> Tuple[float, int, int]:
         S = self.score_matrix(ref_feat, b_feat, freq_a, freq_b)
-        _rowmax = S.amax(dim=1) if int(S.shape[1]) > 0 else S.new_zeros(int(S.shape[0]))
-        _sum, _len, _i0 = kadane_rows(_rowmax.reshape(1, -1), return_index=True)
+        if int(S.shape[0]) == 0 or int(S.shape[1]) == 0:
+            return 0.0, 0, -1
+        _sum, _len, _i0, _j0 = kadane_diagonals(S.unsqueeze(0), return_index=True)
         return float(_sum[0]) if int(_len[0]) > 0 else 0.0, int(_len[0]), int(_i0[0])
 
     def best_of(
@@ -231,9 +459,7 @@ class SeqMatcher:
         kk = min(kk, int(scores.numel()))
         if kk <= 0:
             return []
-        vals, idxs = torch.topk(scores, kk)
-        return [(int(slots[int(b)]), float(vals[i]), int(lens[int(b)]))
-                for i, b in enumerate(idxs.tolist())]
+        return topk_newest_ties(scores, slots, lens, kk)
 
     def premove_freqs(self, freqs: Sequence[Optional[Tensor]], *, device) -> List[Optional[Tensor]]:
         idx = [i for i, f in enumerate(freqs) if f is not None]
@@ -349,7 +575,8 @@ class SeqMatcher:
 
         # Each candidate shares the same query. Bound the temporary similarity
         # matrix independently of the outer recall chunk and its ranking order.
-        rowmax = qp.new_empty(B, _nq_v)
+        scores = qp.new_empty(B)
+        lens = torch.empty((B,), dtype=torch.long, device=qp.device)
         chunk = max(1, _POOL_SCORE_ELEMENTS // max(1, _nq_v * m_max))
         for start in range(0, B, chunk):
             end = min(start + chunk, B)
@@ -368,10 +595,10 @@ class SeqMatcher:
             similarities.masked_fill_(~mask[start:end, None, :], 0.0)
             if excluded is not None and start <= excluded < end:
                 similarities[excluded - start].zero_()
-            rowmax[start:end] = (similarities.max(dim=2).values if similarities.requires_grad
-                                 else similarities.amax(dim=2))
+            sc_s, ln_s = kadane_diagonals(similarities)
+            scores[start:end] = sc_s
+            lens[start:end] = ln_s
             del similarities
-        scores, lens = kadane_rows(rowmax)
 
         if len(self._sp_cache) >= int(self._sp_max):
             self._sp_cache.clear()

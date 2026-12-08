@@ -59,9 +59,9 @@ print(res.recalled[:10], res.context[:200])
 ![Synaptica workflow](assets/workflow-en.png)
 
 1. **Segment attention graph**: one forward pass per write block; attention of layer `layer` is aggregated per segment with `tokensum`. After the positional prior is removed, each row keeps `top-3` targets and each target at most `4` incoming edges, and edges are mirrored. For each attender, the target with the largest weight in its row receives negative edges to the remaining targets of that row, weighted by the relative drop within the row, with edge weights bounded by `2.0` in absolute value.
-2. **Spiking encoding**: each token embedding is projected by a fixed random matrix from `4096` dimensions down to `128` dimensions (`8192/64`); per token the `top-8` entries are set to 1 and the rest to 0, and the results are concatenated in token order into an `8192`-dimensional segment pattern.
-3. **Spiking recall**: question tokens are unrolled into a spike vector and propagated along lateral edges for `6` steps, with membrane potential `mem_t = 0.5·mem_{t-1} + L·s_{t-1}`. The firing threshold is `0.7×clamp(ref/u)`, where `u` is the attention mass of the slot and `ref` the median of positive masses over written slots; the spike amplitude equals the threshold and firing enters a hard refractory period. Fired segments become carriers and are expanded in anchor-score order.
-4. **Anchor scoring**: per-position cosine similarity between question and candidate segments below `0.4` is set to 0; the maximum over candidates is taken for each query token, then the maximum positive contiguous run is taken on the query side; the candidate side is additionally scaled by the length gate `min(1, chars/5)`.
+2. **Isotropic vocabulary index**: static token embeddings are centered and stripped of their top-8 principal components (All-but-the-Top) into half-precision isotropic unit vectors, paired with per-token gates calibrated from morphological length and median background neighbor density, and cached on disk under a SHA-256 model-and-tokenizer fingerprint; segment writes maintain an incremental inverted posting index and active-lexicon prefix/suffix tries.
+3. **Sequence-aligned anchor retrieval**: query tokens expand through isotropic nearest neighbors and morphological prefix/suffix matches to prune candidates via the inverted posting index; bilateral token gates and cosine similarities form a local alignment matrix scored along diagonals by maximum positive contiguous run sum (diagonal Kadane), and query-span diversity with token deduplication selects seed anchors.
+4. **Spiking recall**: seed anchor scores initialize membrane potentials and propagate along lateral edges for `6` steps with `mem_t = 0.5·mem_{t-1} + L·s_{t-1}`. The firing threshold is `0.7×clamp(ref/u)`, where `u` is the attention mass of the slot and `ref` the median of positive masses over written slots; the spike amplitude equals the threshold and firing enters a hard refractory period. Fired segments are ranked by cumulative spike score and expanded with the configured neighbor radius.
 5. **Generation reward**: during question answering the decode attention mass is cut at its `25%` quantile; recalled segments at or above the cut count as rewarded and the rest as penalized: new lateral edges are created between rewarded segments of the current block, from question slots to carriers, and from question slots to rewarded segments; existing edges are modulated by `mass − cut`.
 
 ## Benchmarks
@@ -88,7 +88,7 @@ All arguments are keyword arguments.
 - `backend`: language-model backend implementing at least `embeddings_ids`, `truncated_hidden_attn`, `generate_ids`, `chat_frame_ids`, `decode_attention_mass`, `pad_token_id`, and `decode` (or a `tokenizer` with `decode`).
 - `cfg`: `SynapticaConfig`; the defaults are the recommended configuration.
 - `seed`: `int`, session seed.
-- `encoder`: optional shared read-only `SynapticaEncoder` across sessions (saves `~160 MiB` RAM per session in multi-tenant servers).
+- `encoder`: optional shared read-only `SynapticaEncoder` across sessions (shares a single `VocabIndex` across concurrent sessions in multi-tenant servers).
 
 | Method                                                              | Description                                                                                                                                     |
 | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -110,9 +110,10 @@ All arguments are keyword arguments.
 | `segment_tokens`         | `64`       | Length of one segment (tokens)                                                   |
 | `layer`                  | `19`       | Decoder layer to read attention from (zero-based)                                |
 | `attn_block`             | `256`      | Row block size for chunked attention                                             |
-| `num_neurons`            | `8192`     | Number of spiking neurons, also the pattern width                                |
-| `code_dim`               | `4096`     | Input dimension of the segment projection                                        |
-| `pulse_seed`             | `20240315` | Seed of the projection matrix                                                    |
+| `num_neurons`            | `8192`     | Nominal encoder width                                                            |
+| `code_dim`               | `4096`     | Nominal embedding dimension                                                      |
+| `pulse_seed`             | `20240315` | Deterministic sampling seed for vocabulary isotropy and hubness calibration      |
+| `vocab_cache_dir`        | `None`     | Disk cache directory for `VocabIndex` (defaults to `.vocab_cache/` next to `.syn8`) |
 | `seq_theta`              | `0.4`      | Cosine threshold of anchor scoring                                               |
 | `seq_steps`              | `6`        | Pulse steps during recall                                                        |
 | `graph_pos_debias`       | `1.0`      | Positional debias coefficient, `0` disables it                                   |
@@ -134,7 +135,7 @@ All arguments are keyword arguments.
 
 `input_size` must equal the encoder's `num_neurons`; `num_slots` is the initial slot capacity and grows on demand as content is written. Remaining keywords: `device=None`, `lateral_cfg=None`, `store=None`, `max_cached_segments=0`, `path=None`. `lateral_cfg` controls lateral edges and recall; `store` can be a `SegmentStore` for on-disk segments.
 
-`path` points at a single-file memory: a missing file is created, an existing one loads `mem`, lateral edges, the dedup index and metadata, while segment ids and pattern bitmaps stay in the file and are read on demand through `mmap`. Writes stay in session memory until `save(path=None)` commits them; each commit writes a CRC-checked commit slot (two slots used alternately), so a truncated file falls back to the previous commit. The encoder projection is not stored and is rebuilt from `pulse_seed`; the file records the encoder fingerprint in META and loading fails when the session's fingerprint differs.
+`path` points at a single-file memory: a missing file is created, an existing one loads `mem`, lateral edges, the dedup index and metadata, while segment token IDs stay in the file via `mmap` and populate the in-session vectorized table and incremental inverted posting index. Writes stay in session memory until `save(path=None)` commits them; each commit writes a CRC-checked commit slot (two slots used alternately), so a truncated file falls back to the previous commit. `VocabIndex` is cached independently on disk under a SHA-256 model-and-tokenizer fingerprint and invalidates automatically across model swaps.
 
 ### `LateralConfig`
 
@@ -171,9 +172,9 @@ We warmly welcome the open-source community to provide backends for other model 
 ├── segmenter.py        # Block segmentation
 ├── ann/
 │   ├── attention_graph.py   # Segment attention graph and aggregation
-│   ├── encoder.py           # Segment spike encoding
-│   ├── pulse.py             # Random projection and binarization
-│   ├── seq_match.py         # Anchor scoring
+│   ├── encoder.py           # Encoder and vocabulary index binding
+│   ├── vocab_index.py       # Isotropic vocabulary index and inverted posting pruning
+│   ├── seq_match.py         # Bilateral diagonal alignment and anchor deduplication
 │   ├── gen_attn_reward.py   # Decode attention reward
 │   ├── chunked_attn.py      # Chunked attention
 │   ├── fast_attn.py         # GQA-expanded attention
@@ -182,6 +183,7 @@ We warmly welcome the open-source community to provide backends for other model 
 │       └── capture.py       # Attention capture
 └── snn/
     ├── memory.py        # Memory and recall
+    ├── memfile.py       # Single-file .syn8 storage and mmap
     ├── node.py          # Synapse matrices and lateral edges
     └── store.py         # Segment store
 ```

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from inspect import signature
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
@@ -10,7 +11,7 @@ from .ann.attention_graph import AttentionGraph, AttentionGraphConfig
 from .ann.encoder import SynapticaEncoder
 from .ann.gen_attn_reward import GenAttnReward, GenAttnRewardConfig
 from .ann.llm.capture import capture_hidden_only
-from .ann.seq_match import SeqMatcher
+from .ann.seq_match import SeqMatcher, token_effective_len
 from .snn.memory import SynapticaMemory, WriteStats
 from .types import Span
 
@@ -72,6 +73,8 @@ class SynapticaConfig:
     gen_max_new_tokens: int = 512
 
     device: str = "cpu"
+
+    vocab_cache_dir: Optional[str] = None
 
     def __post_init__(self) -> None:
         if bool(self.unbiased):
@@ -216,16 +219,19 @@ class Synaptica:
             seed=int(self.cfg.pulse_seed),
         )
 
-        memory.bind_encoder(self._segment_encoder, self.encoder.segment_shape())
-        memory.check_encoder(
-            type(self.encoder).config_fingerprint_from(self.encoder.config_dict())
-        )
-
         memory.pad_token_id = getattr(self.backend, "pad_token_id", None)
         _tok = getattr(self.backend, "tokenizer", None)
         memory.special_token_ids = set(
             int(x) for x in (getattr(_tok, "all_special_ids", None) or [])
         )
+        v_idx = self.encoder.bind_backend(
+            self.backend,
+            cache_dir=self.cfg.vocab_cache_dir,
+            special_token_ids=memory.special_token_ids,
+        )
+        memory.bind_vocab_index(v_idx, segment_tokens=int(self.encoder.segment_tokens))
+        memory.bind_encoder(None, self.encoder.segment_shape())
+        memory.check_encoder(self.encoder.config_fingerprint())
         _input_size = int(getattr(self.encoder, "num_neurons", self.cfg.num_neurons))
         if int(getattr(memory, "input_size", _input_size)) != _input_size:
             raise ValueError(
@@ -234,6 +240,7 @@ class Synaptica:
             )
 
         self.absolute_threshold = True
+        self._encoded_span_map: OrderedDict[Tuple[int, int], List[int]] = OrderedDict()
 
     @property
     def _device(self) -> torch.device:
@@ -247,12 +254,10 @@ class Synaptica:
         }
 
     def save(self, path: str) -> int:
-        fp = type(self.encoder).config_fingerprint_from(self.encoder.config_dict())
-        return int(self.memory.save(str(path), encoder=fp))
+        return int(self.memory.save(str(path), encoder=self.encoder.config_fingerprint()))
 
     def compact(self, path: Optional[str] = None) -> Dict[str, int]:
-        fp = type(self.encoder).config_fingerprint_from(self.encoder.config_dict())
-        return self.memory.compact(path=path, encoder=fp)
+        return self.memory.compact(path=path, encoder=self.encoder.config_fingerprint())
 
     def close(self) -> None:
         self.memory.close()
@@ -262,20 +267,16 @@ class Synaptica:
 
     def load_state_dict(self, state: Dict[str, Any]) -> "Synaptica":
         enc_state = state["encoder"]
-        want = type(self.encoder).config_fingerprint_from(self.encoder.config_dict())
-        got = type(self.encoder).config_fingerprint_from(enc_state["config"])
-        if got != want:
-            raise ValueError(
-                f"存档的编码器配置与当前不一致："
-                f"{enc_state['config']} vs {self.encoder.config_dict()}"
-            )
         self.encoder.load_state_dict(enc_state)
         self.memory.load_state_dict(state["memory"])
-
-        self.memory.bind_encoder(self._segment_encoder, self.encoder.segment_shape())
-        self.memory.check_encoder(
-            type(self.encoder).config_fingerprint_from(self.encoder.config_dict())
+        v_idx = self.encoder.bind_backend(
+            self.backend,
+            cache_dir=self.cfg.vocab_cache_dir,
+            special_token_ids=self.memory.special_token_ids,
         )
+        self.memory.bind_vocab_index(v_idx, segment_tokens=int(self.encoder.segment_tokens))
+        self.memory.bind_encoder(None, self.encoder.segment_shape())
+        self.memory.check_encoder(self.encoder.config_fingerprint())
         return self
 
     def _install_token_len_fn(self) -> None:
@@ -288,20 +289,11 @@ class Synaptica:
             for i in ids:
                 v = _cache.get(i)
                 if v is None:
-                    v = len(str(tk.decode([int(i)])).strip())
+                    v = token_effective_len(str(tk.decode([int(i)])))
                     _cache[i] = v
                 out.append(v)
             return out
         self.memory.token_len_fn = _fn
-    def _segment_encoder(self, token_ids: Sequence[int]) -> Any:
-        ids = [int(x) for x in token_ids]
-        e = self.backend.embeddings_ids(ids)
-        e = torch.as_tensor(e, dtype=torch.float32).to(self._device)
-        if e.dim() != 2 or int(e.shape[0]) != len(ids):
-            raise ValueError(f"embeddings_ids 返回 {tuple(e.shape)}，应为 (T, H)，T={len(ids)}")
-
-        pat = self.encoder.encode_tokens(e).reshape(-1)
-        return e.mean(dim=0), pat
 
     def _decode_ids(self, ids: Sequence[int]) -> str:
         fn = getattr(self.backend, "decode", None)
@@ -335,26 +327,22 @@ class Synaptica:
 
     @torch.no_grad()
     def _encode_block(self, ids: Sequence[int], spans: Sequence[Span]) -> torch.Tensor:
-        tok = self.backend.embeddings_ids(list(ids))
-        if tok.dim() != 2:
-            raise ValueError(f"embeddings_ids 返回 {tuple(tok.shape)}，应为 (T, H)")
-        tok = tok.to(self._device).float()
-        if int(tok.shape[0]) != len(ids):
-            raise ValueError(f"嵌入序列长度 {tok.shape[0]} 与 token 数 {len(ids)} 不一致")
         cap = int(self.encoder.segment_tokens)
-        pats_list: List[torch.Tensor] = []
+        n_neu = int(self.encoder.num_neurons)
+        ids_list = [int(x) for x in ids]
         for i, (a, b) in enumerate(spans):
-            n_tok = int(b) - int(a)
-            if n_tok > cap:
-                raise ValueError(f"第 {i} 段有 {n_tok} 个 token，超过 segment_tokens={cap}")
-            p = self.encoder.encode_tokens(tok[a:b])
-            pats_list.append(p.reshape(-1).float())
-        pats = (
-            torch.stack(pats_list, dim=0)
-            if pats_list
-            else torch.zeros(0, int(self.encoder.num_neurons), device=self._device)
-        )
-        self._last_pattern_len = int(pats.shape[1]) if pats.numel() else 0
+            if int(b) - int(a) > cap:
+                raise ValueError(f"第 {i} 段有 {int(b) - int(a)} 个 token，超过 segment_tokens={cap}")
+        pats = torch.zeros((len(spans), n_neu), dtype=torch.float32)
+        if spans:
+            ptr = int(pats.untyped_storage().data_ptr())
+            for i, (a, b) in enumerate(spans):
+                key = (ptr, i * n_neu)
+                self._encoded_span_map[key] = ids_list[int(a) : int(b)]
+                self._encoded_span_map.move_to_end(key)
+            while len(self._encoded_span_map) > 64:
+                self._encoded_span_map.popitem(last=False)
+        self._last_pattern_len = n_neu if spans else 0
         return pats
 
     def _ref_recall_block(
@@ -365,9 +353,9 @@ class Synaptica:
     ) -> Tuple[List[int], int, List[Dict[str, Any]]]:
         if not prior_slots:
             return [], 0, []
-        if int(self.memory.num_laterals_edges) == 0:
-
-            raise RuntimeError(f"{len(prior_slots)} 个已写入段在 L 中没有任何边")
+        eff_steps = int(self.cfg.seq_steps)
+        if eff_steps > 0 and int(self.memory.num_laterals_edges) == 0:
+            eff_steps = 0
         matcher = self.seq_matcher
         scored: Dict[int, float] = {}
         details: List[Dict[str, Any]] = []
@@ -376,35 +364,40 @@ class Synaptica:
         _prior_set = {int(x) for x in prior_slots}
 
         for sp in spots:
+            _q_ids = sp.get("token_ids")
+            if _q_ids is None:
+                _tok_v = sp.get("tokens")
+                if isinstance(_tok_v, torch.Tensor) and _tok_v.numel() > 0:
+                    _q_ids = self._encoded_span_map.get(
+                        (int(_tok_v.untyped_storage().data_ptr()), int(_tok_v.storage_offset()))
+                    )
+            _q_freq = sp.get("freq")
+            if _q_freq is None and _q_ids is not None:
+                _q_freq = self.memory.token_lens(_q_ids)
+            if _q_freq is not None:
+                _nv_sp = sp.get("n_valid")
+                _qf_chk = _q_freq if _nv_sp is None else _q_freq[: max(0, int(_nv_sp))]
+                if not bool((_qf_chk > 0).any()):
+                    continue
+
             n_q += 1
             _hint: Optional[int] = None
-            try:
-
-                _pat = sp.get("tokens")
-                _s = self.memory.find_by_pattern(_pat) if _pat is not None else None
+            if _q_ids is not None:
+                _s = self.memory.find_by_ids(_q_ids)
                 if _s is not None and int(_s) in _prior_set:
                     _hint = int(_s)
-            except Exception:
-                _hint = None
-
-            _q_freq = sp.get("freq")
-            if _q_freq is None and sp.get("token_ids") is not None:
-                _q_freq = self.memory.token_lens(sp["token_ids"])
 
             res = self.memory.ref_recall(
-                sp["tokens"],
+                sp.get("tokens"),
                 matcher=matcher,
+                query_ids=_q_ids,
                 query_freq=_q_freq,
                 scope=prior_slots,
-                steps=int(self.cfg.seq_steps),
+                steps=eff_steps,
                 query_slot_hint=_hint,
-
                 slot_upper_bound=slot_upper_bound,
-
                 gate_keep=float(self.cfg.graph_gate_keep),
-
                 query_valid=sp.get("n_valid"),
-
                 ref_anchor_k=int(self.cfg.ref_anchor_k),
             )
             details.append(res)
@@ -852,25 +845,11 @@ class Synaptica:
         if n_full <= 0:
             return
         covered = ids[: n_full * seg]
-
         spans = self._segment_spans(len(covered))
-        pats = self._encode_block(covered, spans)
-        if int(pats.shape[1]) != int(self.memory.input_size):
-            raise RuntimeError(
-                f"生成段模式长度 {int(pats.shape[1])} 与 input_size "
-                f"{int(self.memory.input_size)} 不一致"
-            )
         new_slots = [
             int(self.memory.store(tuple(int(x) for x in covered[a:b]), None))
             for a, b in spans
         ]
-        n_written = int(
-            self.memory.remember_slot_patterns(
-                [pats[i] for i in range(len(spans))], new_slots
-            )
-        )
-        if n_written != len(new_slots):
-            raise RuntimeError(f"生成段写入条数 {n_written} 与段数 {len(new_slots)} 不一致")
 
         anchor: Optional[int] = None
         if ask.question_slots:
@@ -1012,7 +991,6 @@ class Synaptica:
         blk = list(blk)
 
         spans = self._segment_spans(len(blk))
-        patterns = self._encode_block(blk, spans)
         r.spans = list(spans)
 
         prior_slots = self.memory.stored_slots()
@@ -1025,21 +1003,18 @@ class Synaptica:
         n_q = 0
         details: List[Dict[str, Any]] = []
         if is_qa_block:
-            k = int(self.encoder.token_dims)
-
             _pid = getattr(self.backend, "pad_token_id", None)
             _pid = int(_pid) if _pid is not None else None
 
             spots = []
             for i in range(len(spans)):
-
                 _a, _b = int(spans[i][0]), int(spans[i][1])
                 _seg_ids = blk[_a:_b]
                 _nv: Optional[int] = (
                     int(sum(1 for _v in _seg_ids if int(_v) != int(_pid)))
                     if _pid is not None else None)
                 spots.append({
-                    "tokens": patterns[i].reshape(-1, k),
+                    "tokens": None,
                     "n_valid": _nv,
                     "token_ids": _seg_ids,
                 })
@@ -1078,20 +1053,10 @@ class Synaptica:
             r.forward_count = 1
 
         self.memory.ensure_slots(int(self.memory.num_slots) + len(spans))
-        new_slots: List[int] = []
-        for i, (a, b) in enumerate(spans):
-            new_slots.append(
-                int(
-                    self.memory.store(
-                        tuple(int(x) for x in blk[a:b]),
-                        None,
-                        pattern=patterns[i],
-                    )
-                )
-            )
-        self.memory.remember_slot_patterns(
-            [patterns[i] for i in range(len(spans))], new_slots
-        )
+        new_slots: List[int] = [
+            int(self.memory.store(tuple(int(x) for x in blk[a:b]), None))
+            for a, b in spans
+        ]
         r.write_stats = [
             WriteStats(
                 index=int(s),
