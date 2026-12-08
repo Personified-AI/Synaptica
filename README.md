@@ -66,17 +66,7 @@ print(res.recalled[:10], res.context[:200])
 
 ## 评测
 
-InfiniteBench（`Qwen3.5-9B`）：
-![InfiniteBench 召回臂与完整上下文臂的准确率](assets/Infinitebench_zh.png)
-
-L-Eval（`Qwen3.5-9B`，7 项闭卷长文任务，1,047 题）：
-![L-Eval 召回臂与完整上下文臂的精确匹配率](assets/LEval_zh.png)
-
-`32K → 10M` 上下文扩展与 RULER（33B 全 NoPE 内部模型 + CPU Synaptica）：
-![32K 至 10M 上下文 RULER 准确率与 O(1) 硬件缩放](assets/NoPE_10M_zh.png)
-
-`32K → 10M` BABILong 双模型同题对比、LongMemEval 与跨主干 HotpotQA 泛化：
-![32K 至 10M BABILong 双模型对比、LongMemEval 与 5 主干 HotpotQA 对比](assets/Compare_10M_zh.png)
+由于发生了架构级的变更，我们需要一些时间来重新运行这些所有评测。
 
 ## API
 
