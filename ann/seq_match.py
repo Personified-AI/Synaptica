@@ -108,7 +108,9 @@ def dedup_anchors(
     *,
     jaccard_threshold: float = 0.20,
     min_slot_gap: int = 0,
-    query_spans: Optional[ Any] = None,
+    query_spans: Optional[Any] = None,
+    query_weights: Optional[Sequence[float]] = None,
+    tie_tol: float = 1e-4,
 ) -> List[Tuple[int, float, int]]:
     kk = max(0, int(k))
     if kk == 0 or not items:
@@ -118,13 +120,23 @@ def dedup_anchors(
     if kk == 1 or (jth <= 0.0 and gap <= 0 and not query_spans):
         return list(items[:kk])
 
-    span_cap = max(2, (kk + 1) // 2)
+    tol = max(0.0, float(tie_tol))
     best_sc = float(items[0][1])
     div_floor = 0.35 * best_sc
+    qw = [max(0.0, float(x)) for x in query_weights] if query_weights is not None else None
+    n_qw = len(qw) if qw is not None else 0
     picked: List[Tuple[int, float, int]] = []
     picked_sets: List[set] = []
-    picked_spans: List[Tuple[int, int]] = []
-    deferred: List[Tuple[Tuple[int, float, int], set, Optional[Tuple[int, int]]]] = []
+    tok_cache: Dict[int, set] = {}
+
+    def _tok_set(sl: int) -> set:
+        if jth <= 0.0:
+            return set()
+        s = tok_cache.get(sl)
+        if s is None:
+            s = set(slot_tokens_fn(sl))
+            tok_cache[sl] = s
+        return s
 
     def _is_dup(sl: int, cur_set: set) -> bool:
         if gap > 0 and any(abs(sl - int(p[0])) <= gap for p in picked):
@@ -138,44 +150,139 @@ def dedup_anchors(
                     return True
         return False
 
-    def _span_overlap_count(sp: Tuple[int, int]) -> int:
-        a0, a1 = sp
-        la = max(1, a1 - a0)
-        cnt = 0
-        for b0, b1 in picked_spans:
-            ov = min(a1, b1) - max(a0, b0)
-            if ov > 0 and (ov / float(min(la, max(1, b1 - b0)))) >= 0.5:
-                cnt += 1
-        return cnt
+    def _span_w(lo: int, hi: int) -> float:
+        if qw is None:
+            return float(max(0, hi - lo))
+        a = max(0, lo)
+        b = min(n_qw, hi)
+        return sum(qw[a:b]) if b > a else 0.0
 
-    for it in items:
-        sl = int(it[0])
-        cur_set = set(slot_tokens_fn(sl)) if jth > 0.0 else set()
-        if _is_dup(sl, cur_set):
-            continue
-        q_sp = query_spans.get(sl) if query_spans else None
-        if q_sp is not None and _span_overlap_count(q_sp) >= span_cap:
-            deferred.append((it, cur_set, q_sp))
-            continue
-        if q_sp is not None and picked_spans and float(it[1]) < div_floor and deferred:
-            deferred.append((it, cur_set, q_sp))
-            continue
-        picked.append(it)
-        picked_sets.append(cur_set)
-        if q_sp is not None:
-            picked_spans.append(q_sp)
-        if len(picked) >= kk:
-            return picked
+    def _spans_overlap(sp_a: Tuple[int, int], sp_b: Tuple[int, int]) -> bool:
+        a0, a1 = sp_a
+        b0, b1 = sp_b
+        o0 = max(a0, b0)
+        o1 = min(a1, b1)
+        if o1 <= o0:
+            return False
+        wa = _span_w(a0, a1)
+        if wa <= 0.0:
+            wa = float(max(1, a1 - a0))
+        wb = _span_w(b0, b1)
+        if wb <= 0.0:
+            wb = float(max(1, b1 - b0))
+        w_ov = _span_w(o0, o1)
+        if w_ov <= 0.0 and qw is None:
+            w_ov = float(o1 - o0)
+        return (w_ov / min(wa, wb)) >= 0.5
 
-    for it, cur_set, q_sp in deferred:
-        if len(picked) >= kk:
+    def _group_bands(seq: Sequence[Tuple[int, float, int]]) -> List[List[Tuple[int, float, int]]]:
+        bands: List[List[Tuple[int, float, int]]] = []
+        if not seq:
+            return bands
+        cur = [seq[0]]
+        ref = float(seq[0][1])
+        for it in seq[1:]:
+            if abs(float(it[1]) - ref) <= tol:
+                cur.append(it)
+            else:
+                bands.append(cur)
+                cur = [it]
+                ref = float(it[1])
+        bands.append(cur)
+        return bands
+
+    cluster_reps: List[Optional[Tuple[int, int]]] = []
+    cluster_raw: List[List[Tuple[int, float, int]]] = []
+    if not query_spans:
+        cluster_reps.append(None)
+        cluster_raw.append(list(items))
+    else:
+        for it in items:
+            sl = int(it[0])
+            q_sp = query_spans.get(sl)
+            matched_c = -1
+            for ci, rep in enumerate(cluster_reps):
+                if q_sp is None and rep is None:
+                    matched_c = ci
+                    break
+                if q_sp is not None and rep is not None and _spans_overlap(q_sp, rep):
+                    matched_c = ci
+                    break
+            if matched_c >= 0:
+                cluster_raw[matched_c].append(it)
+            else:
+                cluster_reps.append(q_sp)
+                cluster_raw.append([it])
+
+    n_clusters = len(cluster_raw)
+    cluster_bands: List[List[List[Tuple[int, float, int]]]] = [_group_bands(c) for c in cluster_raw]
+    cluster_picked: List[List[int]] = [[] for _ in range(n_clusters)]
+
+    def _peek_quota_score(ci: int) -> Optional[Tuple[float, float]]:
+        b_list = cluster_bands[ci]
+        while b_list and not b_list[0]:
+            b_list.pop(0)
+        if not b_list:
+            return None
+        top_it = b_list[0][0]
+        raw_sc = float(top_it[1])
+        q_sc = raw_sc if int(top_it[2]) >= 2 else (raw_sc * 0.55)
+        return raw_sc, q_sc
+
+    def _pop_next(ci: int) -> Optional[Tuple[Tuple[int, float, int], set]]:
+        b_list = cluster_bands[ci]
+        refs = cluster_picked[ci]
+        while b_list:
+            rem = b_list[0]
+            if not rem:
+                b_list.pop(0)
+                continue
+            if not refs:
+                best_idx = 0
+            else:
+                best_idx = 0
+                best_dist = -1
+                for idx, cand in enumerate(rem):
+                    csl = int(cand[0])
+                    d = min(abs(csl - r) for r in refs)
+                    if d > best_dist:
+                        best_dist = d
+                        best_idx = idx
+            it = rem.pop(best_idx)
+            if not rem:
+                b_list.pop(0)
+            sl = int(it[0])
+            cur_set = _tok_set(sl)
+            if _is_dup(sl, cur_set):
+                continue
+            return it, cur_set
+        return None
+
+    use_floor = bool(query_spans) and n_clusters > 1
+    while len(picked) < kk:
+        active: List[Tuple[int, float, float]] = []
+        for ci in range(n_clusters):
+            qs = _peek_quota_score(ci)
+            if qs is not None:
+                active.append((ci, qs[0], qs[1]))
+        if not active:
             break
-        if _is_dup(int(it[0]), cur_set):
+        if use_floor:
+            above = [(ci, rsc, qsc) for ci, rsc, qsc in active if rsc >= div_floor]
+            pool_c = above if above else active
+        else:
+            pool_c = active
+        best_ci = max(
+            pool_c,
+            key=lambda x: (x[2] / float(len(cluster_picked[x[0]]) + 1), x[1], -x[0]),
+        )[0]
+        got = _pop_next(best_ci)
+        if got is None:
             continue
+        it, cur_set = got
         picked.append(it)
         picked_sets.append(cur_set)
-        if q_sp is not None:
-            picked_spans.append(q_sp)
+        cluster_picked[best_ci].append(int(it[0]))
     return picked
 
 

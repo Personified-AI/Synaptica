@@ -17,16 +17,16 @@
 
 ## 快速上手
 
-依赖 PyTorch 2.x、`transformers>=4.56`（Qwen3.5 需要 5.x），以及一个能返回中间层隐状态的 Hugging Face 因果语言模型。把 `package/` 加入 `PYTHONPATH` 后按 `session`、`snn.memory`、`ann.llm.backend` 导入；若以仓库根为路径，则按 `package.session` 导入。
+依赖 PyTorch 2.x、`transformers>=4.56`（Qwen3.5 需要 5.x），以及一个能返回中间层隐状态的 Hugging Face 因果语言模型。将本目录（如克隆为 `Synaptica/` 或在仓库内作为 `package/`）的**父目录**加入 `PYTHONPATH` 后按包名导入：
 
 ```bash
 pip install -r requirements.txt
 ```
 
 ```python
-from session import Synaptica, SynapticaConfig
-from snn.memory import SynapticaMemory
-from ann.llm.backend import QwenBackend
+from package.session import Synaptica, SynapticaConfig
+from package.snn.memory import SynapticaMemory
+from package.ann.llm.backend import QwenBackend
 
 cfg = SynapticaConfig(
     device="cuda:0",
@@ -58,11 +58,12 @@ print(res.recalled[:10], res.context[:200])
 
 ![Synaptica 工作流程](assets/workflow-zh.png)
 
-1. **段级注意力图**：每个写块执行一次前向，取第 `layer` 层注意力，按段以 `tokensum` 聚合；扣除位置偏置后，每行保留 `top-3` 个目标、每个目标至多 `4` 条入边，并做镜像补边。随后对每个 attender 取其行内权重最大的目标，向该行其余目标建立负边，权重按行内相对落差计算，边权绝对值上限 `2.0`。
+1. **槽内子区切分与注意力构图**：存储以 `segment_tokens`（默认 `64`）为槽位粒度，槽内按换行与句读边界自动切分为至多 `8` 个路由子区（`uint8` 位掩码）。每个写块前置因果三视野跨块桥接槽（`write_bridge_slots` 与 `pinned_slots`）后执行一次前向，对第 `layer` 层逐头注意力按子区做 Rényi-$\alpha$（默认 $\alpha = 3$）汇聚、因果列 IDF 加权、软底行峰值归一化与位置偏置扣除；保留显著子区边并将源/目标子区掩码打包进 `.syn8` 边表槽位字段的高 8 位。
 2. **词表各向同性索引**：从后端静态词嵌入提取词向量，经中心化与前 8 主成分剥离（All-but-the-Top）得到各向同性半精度单位向量，结合子词有效形态长度与背景近邻中位数密度自标定每个词元的门控权重，并按模型权重与分词器 SHA-256 指纹持久化缓存；记忆写入同步维护增量词元倒排表与前缀/后缀字典树。
-3. **序列对齐锚点检索**：查询词元在各向同性空间展开近邻并与词形扩展取并集，经倒排表剪枝筛出候选段；查询段与候选段的双侧词元门控与余弦相似度构成局部对齐矩阵，沿对角线执行双侧连续子段最大正和（对角 Kadane）打分，经查询跨度覆盖与词元去重选出种子锚点。
-4. **脉冲扩散召回**：以种子锚点得分注入初始膜电位，沿侧向边传播 `6` 步，膜电位按 `mem_t = 0.5·mem_{t-1} + L·s_{t-1}` 更新；发放阈值取 `0.7×clamp(ref/u)`，其中 `u` 为该槽位的注意力质量、`ref` 为已写槽位正质量的中位数；发放幅度等于阈值，发放后进入硬不应期。发放的段按累计脉冲得分排序并按邻接半径展开。
-5. **生成奖励**：问答阶段按解码注意力质量取 `25%` 分位为切点，质量不低于切点的召回段记为奖励，其余记为惩罚：被奖励的本块段之间、问题槽到载体、问题槽到被奖励段之间新建侧向边；已有边按「质量 − 切点」调制。
+3. **序列对齐与子区锚点定位**：查询词元在各向同性空间展开近邻并与词形扩展取并集，经倒排表剪枝筛出候选段；查询段与候选段的双侧词元门控与余弦相似度构成局部对齐矩阵，沿对角线执行双侧连续子段最大正和（对角 Kadane）打分，定位命中区间对应的候选槽位与活跃子区掩码，经查询跨度覆盖与词元去重选出种子锚点。
+4. **多跳竞争脉冲召回**：以种子锚点的活跃子区掩码门控出边（仅当源槽活跃子区与边的源掩码相交时导通），以单位接力脉冲沿侧向边按每跳 `k-WTA` 配额（`kwta_schedule`）逐跳竞争传播，并按配置的邻接半径展开。当 `subspan_routing=False` 时走整槽膜电位阈值脉冲传播路径。
+5. **流式多头 `Q·K` 原型索引与互补召回**（`enable_kv_index=True`，面向全 NoPE / 混合 NoPE 模型深层跨上下文零字面重叠联想）：写入期在同一前向中按子区抽取 `K` 原型，以首块均值 $\mu_0$ 为锚保存 `int8` 残差方向、`fp16` 残差模长与精确滑动残差和，同时用 Algorithm-R 水塘采样维护 `32` 条多 token 历史查询 `Q`；查询期按滑动均值重中心化并用强度量均值配分函数 $\bar{Z}$ 惰性刷新背景分母 $B_{h,u}$，选出带 `kv_min_slot_gap` 事件间隔的互补锚点执行多跳 `k-WTA` 接力，与词面分支合并进召回前缀树。索引随 `.syn8` 单文件一并落盘与压缩。
+6. **生成奖励**：问答阶段按解码注意力质量取 `25%` 分位为切点，质量不低于切点的召回段记为奖励，其余记为惩罚：被奖励的本块段之间、问题槽到载体、问题槽到被奖励段之间新建侧向边；已有边按「质量 − 切点」调制。
 
 ## 评测
 
@@ -85,7 +86,7 @@ print(res.recalled[:10], res.context[:200])
 | `write(ids)`                                                        | 等价于 `run(ids, mode="write")`                                                                 |
 | `ask(ids, **kw)`                                                    | 等价于 `run(ids, mode="qa", **kw)`，返回 `AskResult`                                            |
 | `run(ids, *, mode, question=None, question_span=None, system=None)` | `mode` 为 `"write"` 或 `"qa"`；`question` 接在召回前缀与当前块之后；`system` 传给后端的聊天模板 |
-| `reset()`                                                           | 清空记忆、侧向边与缓存                                                                          |
+| `reset()`                                                           | 重置节点膜电位与前向计数                                                                        |
 | `stats(result=None)`                                                | 返回统计字典                                                                                    |
 | `state_dict()` / `load_state_dict(state)`                           | 记忆与编码器存档；装载时校验编码器配置指纹                                                      |
 | `save(path)`                                                        | 把记忆写入单文件（见 `SynapticaMemory` 的 `path` 参数）                                         |
@@ -103,8 +104,23 @@ print(res.recalled[:10], res.context[:200])
 | `num_neurons`            | `8192`     | 编码器标称宽度                                                            |
 | `code_dim`               | `4096`     | 词嵌入输入维标称值                                                        |
 | `pulse_seed`             | `20240315` | 词表各向同性采样子空间与近邻参考集的随机种子                              |
-| `vocab_cache_dir`        | `None`     | 词表索引磁盘缓存目录，默认位于 `.syn8` 同目录 `.vocab_cache/`             |
-| `seq_theta`              | `0.4`      | 锚段打分的余弦阈值                                                        |
+| `vocab_cache_dir`        | `None`        | 词表索引磁盘缓存目录，默认位于 `.syn8` 同目录 `.vocab_cache/`             |
+| `subspan_routing`        | `True`        | 启用槽内 `uint8` 子区切分、逐头 Rényi-$\alpha$ 构图与多跳 `k-WTA` 接力    |
+| `renyi_alpha`            | `3.0`         | 子区注意力聚合的 Rényi 阶数                                               |
+| `sub_out_degree`         | `3`           | 每个子区保留的出边上限                                                    |
+| `sub_max_in_degree`      | `6`           | 每个子区的入度上限                                                        |
+| `write_bridge_slots`     | `8`           | 写块前置的因果三视野跨块桥接槽数量（`0` 为关闭）                          |
+| `pinned_slots`           | `()`          | 写块桥接前缀中常驻保留的锚定槽位元组                                      |
+| `kwta_schedule`          | `(6, 4, 2)`   | 主召回路径每跳保留的 `k-WTA` 竞争胜出槽数                                 |
+| `enable_kv_index`        | `False`       | 启用流式多头 `Q·K` 原型索引与互补召回                                     |
+| `kv_pre_rope`            | `True`        | 捕获 `Q/K` 时对旋转位置编码施加精确正交逆变换                             |
+| `kv_anchor_k`            | `6`           | `Q·K` 互补分支选取的锚点槽数                                              |
+| `kv_min_slot_gap`        | `16`          | `Q·K` 互补锚点间的最小槽位事件间隔                                        |
+| `kv_kwta_schedule`       | `(3, 2)`      | `Q·K` 互补分支每跳保留的 `k-WTA` 胜出槽数                                 |
+| `kv_max_protos_per_subspan` | `4`        | 每个子区抽取的 `K` 原型向量上限                                           |
+| `kv_reservoir_size`      | `32`          | Algorithm-R 多 token 参考查询水塘容量                                     |
+| `kv_temperature`         | `0.08`        | 多头原型匹配的 softmax 温度                                               |
+| `seq_theta`              | `0.4`         | 锚段打分的余弦阈值                                                        |
 | `seq_steps`              | `6`        | 召回时的脉冲步数                                                          |
 | `graph_pos_debias`       | `1.0`      | 位置偏置衰减系数，`0` 为关闭                                              |
 | `graph_out_degree`       | `3`        | 每个 attender 保留的出边数                                                |
@@ -133,11 +149,11 @@ print(res.recalled[:10], res.context[:200])
 | --------------------------- | ------ | ------------------------ |
 | `alpha`                     | `1.0`  | 新边权重缩放             |
 | `max_weight`                | `2.0`  | 边权上限（正负同界）     |
-| `max_out_degree`            | `3`    | 每个源节点保留的出边数   |
-| `max_new_edges_per_segment` | `1`    | 每段新增边预算           |
+| `max_out_degree`            | `6`    | 每个源节点保留的出边数   |
+| `max_new_edges_per_segment` | `2`    | 每段跨前缀新增边预算     |
 | `lr`                        | `10.0` | 权重学习率               |
 | `decay`                     | `0.01` | 权重衰减                 |
-| `neg_gain`                  | `1.0`  | 负边增益                 |
+| `neg_gain`                  | `0.0`  | 负边增益                 |
 | `attn_q`                    | `0.25` | 生成注意力质量的分位切点 |
 | `recall_fire_theta`         | `0.7`  | 召回阈值比例             |
 | `mem_beta`                  | `0.5`  | 膜电位保留系数           |
@@ -159,9 +175,10 @@ print(res.recalled[:10], res.context[:200])
 ./
 ├── session.py          # Synaptica、SynapticaConfig、结果类型
 ├── types.py            # Span 等共享类型
-├── segmenter.py        # 分块切段
+├── segmenter.py        # 分块切段与槽内子区切分
 ├── ann/
-│   ├── attention_graph.py   # 段级注意力图与聚合
+│   ├── attention_graph.py   # 段/子区注意力图与 Rényi 聚合
+│   ├── kv_index.py          # 流式多头 Q·K 原型索引与惰性重标定
 │   ├── encoder.py           # 编码器与词表索引绑定
 │   ├── vocab_index.py       # 词表各向同性索引与倒排剪枝
 │   ├── seq_match.py         # 双侧对角序列对齐与锚点去重

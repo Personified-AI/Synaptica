@@ -7,12 +7,13 @@ import math
 import os
 from array import array
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import torch
 from torch import Tensor
 
+from ..ann.kv_index import KVPrototypeConfig, KVPrototypeIndex
 from ..ann.seq_match import (
     SeqMatcher,
     dedup_anchors,
@@ -22,6 +23,8 @@ from ..ann.seq_match import (
     topk_newest_ties,
 )
 from ..ann.vocab_index import LexiconPostingIndex, VocabIndex
+from ..segmenter import partition_slot_subspans, span_overlap_submask
+from .memfile import pack_edge_slots_and_masks, unpack_edge_slots_and_masks
 from .node import LateralConfig, LateralState, SynapticaNode
 from .store import SegmentStore, as_token_ids
 
@@ -136,6 +139,13 @@ class SynapticaMemory:
         self.pad_token_id: Optional[int] = None
 
         self.special_token_ids: set = set()
+        self.token_mask_fn: Optional[Callable[..., Sequence[bool]]] = None
+        self.decode_piece_fn: Optional[Callable[[int], str]] = None
+
+        self.kv_index: Optional[KVPrototypeIndex] = None
+        self._kv_blob_span: Optional[Tuple[int, int, int]] = None
+        self._kv_blob_saved_ver: Tuple[int, int] = (-1, -1)
+        self._slot_subspans: Dict[int, Tuple[int, List[Tuple[int, int]]]] = {}
 
         self.token_counts: Dict[int, int] = {}
         self.token_total: int = 0
@@ -159,6 +169,8 @@ class SynapticaMemory:
         self._meta_valid: np.ndarray = np.empty((0, 0), dtype=np.bool_)
         self._meta_ready: np.ndarray = np.empty((0,), dtype=np.bool_)
         self._last_query_spans: Dict[int, Tuple[int, int]] = {}
+        self._last_cand_spans: Dict[int, Tuple[int, int]] = {}
+        self._last_query_weights: Optional[List[float]] = None
 
         if path is not None:
             self._open_file(str(path))
@@ -183,8 +195,19 @@ class SynapticaMemory:
                 self.attn_u = torch.from_numpy(
                     np.frombuffer(raw_au, dtype=np.float32).copy()
                 ).to(self.node.mem.device)
+            kv_meta = meta.get("kv_blob")
+            if isinstance(kv_meta, (list, tuple)) and len(kv_meta) == 3 and int(kv_meta[1]) > 0:
+                kv_off, kv_n, kv_crc = int(kv_meta[0]), int(kv_meta[1]), int(kv_meta[2])
+                kv_raw = mf.read_blob(kv_off, kv_n, kv_crc)
+                self.kv_index = KVPrototypeIndex.from_bytes(kv_raw)
+                self._kv_blob_span = (kv_off, kv_n, kv_crc)
+                self._kv_blob_saved_ver = (
+                    self.kv_index.num_subspans,
+                    self.kv_index.num_prototypes,
+                )
         self._slot_cursor = 0
         self._meta_cap = 0
+        self._slot_subspans.clear()
         if self._lex_index is not None:
             self._lex_index.clear()
         n = int(mf.num_slots)
@@ -196,19 +219,25 @@ class SynapticaMemory:
                     np.asarray(mem[: int(self.num_slots)], dtype=np.float32).copy()
                 ).to(self.node.mem.device)
             (pos_s, pos_d, pos_v), (neg_s, neg_d, neg_v) = mf.edges()
+            pos_src, pos_sm = unpack_edge_slots_and_masks(pos_s)
+            pos_dst, pos_dm = unpack_edge_slots_and_masks(pos_d)
+            neg_src, _ = unpack_edge_slots_and_masks(neg_s)
+            neg_dst, _ = unpack_edge_slots_and_masks(neg_d)
             pos_i = torch.stack([
-                torch.from_numpy(np.asarray(pos_s).copy()).long(),
-                torch.from_numpy(np.asarray(pos_d).copy()).long(),
+                torch.from_numpy(pos_src).long(),
+                torch.from_numpy(pos_dst).long(),
             ])
             neg_i = torch.stack([
-                torch.from_numpy(np.asarray(neg_s).copy()).long(),
-                torch.from_numpy(np.asarray(neg_d).copy()).long(),
+                torch.from_numpy(neg_src).long(),
+                torch.from_numpy(neg_dst).long(),
             ])
-            if int(pos_i.shape[1]) > 0:
+            if int(pos_i.shape[1]) > 0 or int(neg_i.shape[1]) > 0:
                 self.node.attach_lateral(cfg=self.lateral_cfg)
                 state: Dict[str, Any] = {
                     "index": pos_i,
                     "values": torch.from_numpy(np.asarray(pos_v).copy().astype("float32")),
+                    "src_masks": torch.from_numpy(pos_sm.copy()),
+                    "dst_masks": torch.from_numpy(pos_dm.copy()),
                     "edge_order": "src_dest",
                     "config": self.lateral_cfg.to_json(),
                 }
@@ -244,16 +273,19 @@ class SynapticaMemory:
 
         lat = self.node.lateral
         if lat is None:
-            pos_i = torch.zeros(2, 0, dtype=torch.long)
+            pos_s_u64 = np.empty(0, dtype=np.uint64)
+            pos_d_u64 = np.empty(0, dtype=np.uint64)
             pos_v = torch.zeros(0)
             neg_i = torch.zeros(2, 0, dtype=torch.long)
             neg_v = torch.zeros(0)
         else:
             pos_i = lat.index.detach().cpu().long()
+            pos_s_u64 = pack_edge_slots_and_masks(pos_i[0], lat.src_masks)
+            pos_d_u64 = pack_edge_slots_and_masks(pos_i[1], lat.dst_masks)
             pos_v = lat.values.detach().cpu().float()
             neg_i = lat.neg_index.detach().cpu().long()
             neg_v = lat.neg_values.detach().cpu().float()
-        epos = (pos_i[0], pos_i[1], pos_v)
+        epos = (pos_s_u64, pos_d_u64, pos_v)
         eneg = (neg_i[0], neg_i[1], neg_v)
         mem = self.node.mem.detach().cpu().float().numpy()
         out_meta: Dict[str, Any] = {
@@ -273,6 +305,15 @@ class SynapticaMemory:
             out_meta["attn_u_b64"] = base64.b64encode(
                 zlib.compress(au_np.tobytes(), level=1)
             ).decode("ascii")
+        if self.kv_index is not None and self.kv_index.num_prototypes > 0:
+            cur_ver = (self.kv_index.num_subspans, self.kv_index.num_prototypes)
+            if self._kv_blob_span is not None and self._kv_blob_saved_ver == cur_ver:
+                kv_span = self._kv_blob_span
+            else:
+                kv_span = self.file.append_blob(self.kv_index.to_bytes())
+                self._kv_blob_span = kv_span
+                self._kv_blob_saved_ver = cur_ver
+            out_meta["kv_blob"] = [int(kv_span[0]), int(kv_span[1]), int(kv_span[2])]
         self.file.save(out_meta, epos, eneg, mem)
         self._bump()
         return int(self.file.seq)
@@ -300,17 +341,20 @@ class SynapticaMemory:
         lat = self.node.lateral
         if lat is not None:
             total += int(lat.index.numel()) * 8 + int(lat.values.numel()) * 4
+            total += int(lat.src_masks.numel()) + int(lat.dst_masks.numel())
             total += int(lat.neg_index.numel()) * 8 + int(lat.neg_values.numel()) * 4
             if getattr(lat, "_csr_cache", None) is not None:
                 indptr, dest, vals = lat._csr_cache
                 total += int(indptr.numel() + dest.numel()) * 8 + int(vals.numel()) * 4
+        if self.kv_index is not None:
+            total += int(self.kv_index.ram_bytes())
         return int(total)
 
     def compact(self, path: Optional[str] = None, **meta: Any) -> Dict[str, int]:
         from .memfile import MemoryFile
 
         target = str(path) if path is not None else (
-            str(self.file.path) if self.file is not None else ""
+            str(self.file.path) if self.file is not None else str(getattr(self, "_file_path", "") or "")
         )
         if not target:
             raise RuntimeError("未配置文件：构造时传 path，或调用 compact(path=...)")
@@ -325,6 +369,7 @@ class SynapticaMemory:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
+        new_kv_span: Optional[Tuple[int, int, int]] = None
         fresh = MemoryFile.create(tmp_path)
         try:
             for sid in slots:
@@ -335,16 +380,19 @@ class SynapticaMemory:
 
             lat = self.node.lateral
             if lat is None:
-                pos_i = torch.zeros(2, 0, dtype=torch.long)
+                pos_s_u64 = np.empty(0, dtype=np.uint64)
+                pos_d_u64 = np.empty(0, dtype=np.uint64)
                 pos_v = torch.zeros(0)
                 neg_i = torch.zeros(2, 0, dtype=torch.long)
                 neg_v = torch.zeros(0)
             else:
                 pos_i = lat.index.detach().cpu().long()
+                pos_s_u64 = pack_edge_slots_and_masks(pos_i[0], lat.src_masks)
+                pos_d_u64 = pack_edge_slots_and_masks(pos_i[1], lat.dst_masks)
                 pos_v = lat.values.detach().cpu().float()
                 neg_i = lat.neg_index.detach().cpu().long()
                 neg_v = lat.neg_values.detach().cpu().float()
-            epos = (pos_i[0], pos_i[1], pos_v)
+            epos = (pos_s_u64, pos_d_u64, pos_v)
             eneg = (neg_i[0], neg_i[1], neg_v)
             mem = self.node.mem.detach().cpu().float().numpy()
             out_meta: Dict[str, Any] = {
@@ -364,6 +412,9 @@ class SynapticaMemory:
                 out_meta["attn_u_b64"] = base64.b64encode(
                     zlib.compress(au_np.tobytes(), level=1)
                 ).decode("ascii")
+            if self.kv_index is not None and self.kv_index.num_prototypes > 0:
+                new_kv_span = fresh.append_blob(self.kv_index.to_bytes())
+                out_meta["kv_blob"] = [int(new_kv_span[0]), int(new_kv_span[1]), int(new_kv_span[2])]
             fresh.save(out_meta, epos, eneg, mem)
         finally:
             fresh.close()
@@ -374,6 +425,11 @@ class SynapticaMemory:
         os.replace(tmp_path, target)
         self._file_path = target
         self.file = MemoryFile.open(target)
+        self._kv_blob_span = new_kv_span
+        if new_kv_span is not None and self.kv_index is not None:
+            self._kv_blob_saved_ver = (self.kv_index.num_subspans, self.kv_index.num_prototypes)
+        else:
+            self._kv_blob_saved_ver = (-1, -1)
         self._file_dirty.clear()
         self._file_ids.clear()
         self._bump()
@@ -491,21 +547,34 @@ class SynapticaMemory:
         after = int(lat.num_edges)
         n_cross = int(
             lat.count_edges(
-                dest=list(range(int(prefix_len))),
+                dest=list(slot_index[: int(prefix_len)]),
                 src=list(slot_index[int(prefix_len) :]),
             )
         )
         return after - before, n_cross
 
     def add_laterals(
-        self, dest: Sequence[int], src: Sequence[int], values: Sequence[float],
-        *, weak: bool = False
+        self,
+        dest: Sequence[int],
+        src: Sequence[int],
+        values: Sequence[float],
+        *,
+        weak: bool = False,
+        src_masks: Optional[Sequence[int]] = None,
+        dst_masks: Optional[Sequence[int]] = None,
     ) -> int:
         lat = self.node.lateral
         if lat is None:
             raise RuntimeError("侧向突触未初始化")
-        st = lat.add_laterals(list(dest), list(src), list(values),
-                              mode="create_only", weak=bool(weak))
+        st = lat.add_laterals(
+            list(dest),
+            list(src),
+            list(values),
+            mode="create_only",
+            weak=bool(weak),
+            src_masks=src_masks,
+            dst_masks=dst_masks,
+        )
         return int(st.get("created", 0))
 
     def has_lateral(self, dest: int, src: int) -> bool:
@@ -581,6 +650,8 @@ class SynapticaMemory:
         au = getattr(self, "attn_u", None)
         if au is not None:
             st["attn_u"] = au.detach().cpu().clone()
+        if self.kv_index is not None and self.kv_index.num_prototypes > 0:
+            st["kv_index_bytes"] = self.kv_index.to_bytes()
         return st
 
     @staticmethod
@@ -628,6 +699,12 @@ class SynapticaMemory:
             self.lateral_cfg = self.node.lateral.cfg
         if "attn_u" in state and state["attn_u"] is not None:
             self.attn_u = state["attn_u"].clone().to(dev)
+        self._slot_subspans.clear()
+        kv_raw = state.get("kv_index_bytes")
+        if kv_raw:
+            self.kv_index = KVPrototypeIndex.from_bytes(kv_raw)
+        else:
+            self.kv_index = None
 
         self._bump()
         return self
@@ -666,6 +743,7 @@ class SynapticaMemory:
         else:
             self.payloads[index] = array("i", (int(x) for x in ids))
         self._slot_ver[index] = int(self._slot_ver.get(index, 0)) + 1
+        self._slot_subspans.pop(index, None)
         if 0 <= index < int(self._meta_cap):
             self._meta_ready[index] = False
         if self._lex_index is not None and index in self._lex_index.slot_tokens:
@@ -771,6 +849,58 @@ class SynapticaMemory:
         return torch.tensor([float(x) for x in _fn([int(t) for t in token_ids])],
                             dtype=torch.float32)
 
+    def ensure_kv_index(self, cfg: Optional[KVPrototypeConfig] = None) -> KVPrototypeIndex:
+        if self.kv_index is None:
+            self.kv_index = KVPrototypeIndex(cfg)
+        elif cfg is not None:
+            self.kv_index.cfg = cfg
+        return self.kv_index
+
+    def token_valid_mask(self, token_ids: Sequence[int]) -> np.ndarray:
+        n = len(token_ids)
+        vm = np.zeros((n,), dtype=np.bool_)
+        if n == 0:
+            return vm
+        vlen_opt = self.valid_len(token_ids)
+        vlen = n if vlen_opt is None else min(n, max(0, int(vlen_opt)))
+        if vlen > 0:
+            vm[:vlen] = True
+        bad_ids = set(int(x) for x in (getattr(self, "special_token_ids", None) or ()))
+        if bad_ids:
+            for j, tid in enumerate(token_ids[:vlen]):
+                if int(tid) in bad_ids:
+                    vm[j] = False
+        fn = getattr(self, "token_mask_fn", None)
+        if callable(fn):
+            custom = fn(token_ids)
+            if custom is not None:
+                vm &= np.asarray(custom, dtype=np.bool_).reshape(n)
+        return vm
+
+    def slot_subspans(self, slot: int, *, max_subspans: int = 8) -> List[Tuple[int, int]]:
+        sl = int(slot)
+        ver = int(self._slot_ver.get(sl, 0))
+        cached = self._slot_subspans.get(sl)
+        if cached is not None and cached[0] == ver:
+            return cached[1]
+        ids = self.segment_token_ids(sl) or []
+        if not ids:
+            return []
+        vm = self.token_valid_mask(ids)
+        subs = partition_slot_subspans(
+            ids,
+            valid_mask=vm,
+            decode_piece=getattr(self, "decode_piece_fn", None),
+            pad_token_id=self.pad_token_id,
+            max_subspans=max_subspans,
+        )
+        self._slot_subspans[sl] = (ver, subs)
+        return subs
+
+    def span_submask(self, slot: int, start: int, end: int) -> int:
+        subs = self.slot_subspans(int(slot))
+        return span_overlap_submask(subs, int(start), int(end))
+
     def slot_semantic_tokens(self, slot: int) -> set:
         sl = int(slot)
         if self._lex_index is not None:
@@ -854,6 +984,10 @@ class SynapticaMemory:
                 for j, tid in enumerate(ids):
                     if int(tid) in bad_ids:
                         vm[j] = False
+            if callable(getattr(self, "token_mask_fn", None)):
+                custom = self.token_mask_fn(ids)
+                if custom is not None:
+                    vm &= np.asarray(custom, dtype=np.bool_).reshape(n_ids)
             if n_ids == seg_tokens:
                 self._meta_ids[sl] = np.asarray(ids, dtype=np.int32)
                 self._meta_valid[sl] = vm
@@ -943,6 +1077,7 @@ class SynapticaMemory:
         all_sc: List[Tensor] = []
         all_ln: List[Tensor] = []
         all_i0: List[Tensor] = []
+        all_j0: List[Tensor] = []
         batch_step = 4096
 
         for c0 in range(0, n_cand, batch_step):
@@ -988,14 +1123,16 @@ class SynapticaMemory:
                     & (c_ids[:, None, :] == q_ids_t[None, :, None])
                     & c_valid[:, None, :]
                 )
-            sc_b, ln_b, i0_b, _ = kadane_diagonals(sim, bridge_mask=b_mask, return_index=True)
+            sc_b, ln_b, i0_b, j0_b = kadane_diagonals(sim, bridge_mask=b_mask, return_index=True)
             all_sc.append(sc_b)
             all_ln.append(ln_b)
             all_i0.append(i0_b)
+            all_j0.append(j0_b)
 
         scores_cat = torch.cat(all_sc, dim=0)
         lens_cat = torch.cat(all_ln, dim=0)
         i0_cat = torch.cat(all_i0, dim=0)
+        j0_cat = torch.cat(all_j0, dim=0)
         keep_k = min(max(0, int(k)), int(scores_cat.numel()))
         if keep_k > 0:
             cand_map: Dict[int, Tuple[int, float, int]] = {
@@ -1018,14 +1155,23 @@ class SynapticaMemory:
         top_set = {int(t[0]) for t in tops}
         if top_set:
             i0_list = i0_cat.tolist()
+            j0_list = j0_cat.tolist()
             ln_list = lens_cat.tolist()
             self._last_query_spans = {
                 int(sl): (int(i0_list[idx]), int(i0_list[idx] + ln_list[idx]))
                 for idx, sl in enumerate(cand_slots)
                 if int(sl) in top_set and int(ln_list[idx]) > 0 and int(i0_list[idx]) >= 0
             }
+            self._last_cand_spans = {
+                int(sl): (int(j0_list[idx]), int(j0_list[idx] + ln_list[idx]))
+                for idx, sl in enumerate(cand_slots)
+                if int(sl) in top_set and int(ln_list[idx]) > 0 and int(j0_list[idx]) >= 0
+            }
+            self._last_query_weights = gq.tolist()
         else:
             self._last_query_spans = {}
+            self._last_cand_spans = {}
+            self._last_query_weights = None
         return (tops, cand_slots, scores_cat, lens_cat)
 
     def _recall_pool_ranked(
@@ -1261,6 +1407,109 @@ class SynapticaMemory:
         return out
 
     @torch.no_grad()
+    def recall_subspan_kwta(
+        self,
+        *,
+        seed_slots: Sequence[int],
+        seed_masks: Optional[Dict[int, int]] = None,
+        seed_scores: Optional[Dict[int, float]] = None,
+        hop_caps: Sequence[int] = (6, 4, 2),
+        slot_upper_bound: Optional[int] = None,
+        allowed_slots: Optional[Set[int]] = None,
+        exclude_fired: Optional[Set[int]] = None,
+    ) -> Tuple[List[int], Dict[int, float], Dict[int, int], List[List[Any]]]:
+        ub = None if slot_upper_bound is None else int(slot_upper_bound)
+        active_masks: Dict[int, int] = {}
+        scores: Dict[int, float] = {}
+        fired: Set[int] = set(int(s) for s in (exclude_fired or ()))
+        frontier: List[int] = []
+        traversed: List[List[Any]] = []
+
+        for s_raw in seed_slots:
+            s = int(s_raw)
+            if s < 0 or (ub is not None and s >= ub):
+                continue
+            if allowed_slots is not None and s not in allowed_slots:
+                continue
+            if not self.has_slot(s):
+                continue
+            m = int((seed_masks or {}).get(s, 0xFF)) & 0xFF
+            if m == 0:
+                m = 0xFF
+            active_masks[s] = active_masks.get(s, 0) | m
+            sc = float((seed_scores or {}).get(s, 1.0))
+            if s not in scores or sc > scores[s]:
+                scores[s] = sc
+            if s not in fired:
+                fired.add(s)
+                frontier.append(s)
+
+        lat = self.node.lateral
+        if not frontier or lat is None or lat.num_edges == 0 or not hop_caps:
+            return sorted(scores), scores, active_masks, traversed
+
+        lat.ensure_slots(self.num_slots)
+        indptr_t, dest_t, vals_t, sm_t, dm_t = lat._csr_masked()
+        indptr = indptr_t.detach().cpu().tolist()
+        dest_l = dest_t.detach().cpu().tolist()
+        vals_l = vals_t.detach().cpu().tolist()
+        sm_l = sm_t.detach().cpu().tolist()
+        dm_l = dm_t.detach().cpu().tolist()
+        max_csr_slot = len(indptr) - 1
+
+        for cap_raw in hop_caps:
+            cap = int(cap_raw)
+            if cap <= 0 or not frontier:
+                break
+            cand_cur: Dict[int, float] = {}
+            cand_mask: Dict[int, int] = {}
+            cand_parent: Dict[int, Tuple[int, float]] = {}
+
+            for u in frontier:
+                if u < 0 or u >= max_csr_slot:
+                    continue
+                u_mask = active_masks.get(u, 0xFF)
+                lo, hi = indptr[u], indptr[u + 1]
+                for e_idx in range(lo, hi):
+                    w = float(vals_l[e_idx])
+                    if w <= 0.0:
+                        continue
+                    if (u_mask & int(sm_l[e_idx])) == 0:
+                        continue
+                    v = int(dest_l[e_idx])
+                    if ub is not None and v >= ub:
+                        continue
+                    if allowed_slots is not None and v not in allowed_slots:
+                        continue
+                    if not self.has_slot(v):
+                        continue
+                    dm_v = int(dm_l[e_idx]) & 0xFF
+                    if v in fired:
+                        if v in active_masks:
+                            active_masks[v] |= dm_v
+                        continue
+                    cand_cur[v] = cand_cur.get(v, 0.0) + w
+                    cand_mask[v] = cand_mask.get(v, 0) | (dm_v if dm_v != 0 else 0xFF)
+                    prev_p = cand_parent.get(v)
+                    if prev_p is None or w > prev_p[1]:
+                        cand_parent[v] = (u, w)
+
+            if not cand_cur:
+                break
+            winners = sorted(cand_cur.items(), key=lambda kv: (-kv[1], -kv[0]))[:cap]
+            next_frontier: List[int] = []
+            for v, cur_v in winners:
+                fired.add(v)
+                active_masks[v] = cand_mask[v]
+                scores[v] = float(cur_v)
+                p_src, _ = cand_parent[v]
+                traversed.append([int(p_src), int(v), float(cur_v), "carrier"])
+                next_frontier.append(v)
+            frontier = next_frontier
+
+        return sorted(scores), scores, active_masks, traversed
+
+    @torch.no_grad()
     def ref_recall(
         self,
         query_tokens: Optional[Tensor] = None,
@@ -1278,6 +1527,8 @@ class SynapticaMemory:
         force_anchor: Optional[Tuple[int, float, int]] = None,
         query_slot_hint: Optional[int] = None,
         slot_upper_bound: Optional[int] = None,
+        subspan_kwta: bool = False,
+        kwta_schedule: Sequence[int] = (6, 4, 2),
     ) -> Dict[str, Any]:
         out: Dict[str, Any] = {
             "recalled": [],
@@ -1318,6 +1569,8 @@ class SynapticaMemory:
             use_dedup = want_k > 1 and (float(anchor_dedup_jaccard) > 0.0 or int(anchor_min_gap) > 0)
             scan_k = max(want_k * 64, 256) if use_dedup else want_k
             self._last_query_spans = {}
+            self._last_cand_spans = {}
+            self._last_query_weights = None
             _scan = self._recall_pool_ranked(
                 _q_tok,
                 pool,
@@ -1340,6 +1593,7 @@ class SynapticaMemory:
                     jaccard_threshold=float(anchor_dedup_jaccard),
                     min_slot_gap=int(anchor_min_gap),
                     query_spans=self._last_query_spans or None,
+                    query_weights=self._last_query_weights,
                 )
             else:
                 _anchors = _pos_anchors[:want_k]
@@ -1349,6 +1603,53 @@ class SynapticaMemory:
         ref_slot, ref_score = int(_anchors[0][0]), float(_anchors[0][1])
         out["anchors"] = [(int(a[0]), float(a[1])) for a in _anchors]
         out["n_anchors_k"] = len(_anchors)
+
+        if bool(subspan_kwta):
+            seed_slots = [int(a[0]) for a in _anchors]
+            seed_scores = {int(a[0]): float(a[1]) for a in _anchors}
+            seed_masks: Dict[int, int] = {}
+            for s in seed_slots:
+                csp = self._last_cand_spans.get(s)
+                if csp is not None:
+                    seed_masks[s] = self.span_submask(s, csp[0], csp[1])
+                else:
+                    seed_masks[s] = 0xFF
+            eff_caps = list(kwta_schedule[: max(0, int(steps))]) if int(steps) > 0 else []
+            allow_set = None if scope is None or len(pool) == len(all_segs) else {int(s) for s in pool}
+            rec_slots, kw_scores, act_masks, kw_edges = self.recall_subspan_kwta(
+                seed_slots=seed_slots,
+                seed_masks=seed_masks,
+                seed_scores=seed_scores,
+                hop_caps=eff_caps,
+                slot_upper_bound=slot_upper_bound,
+                allowed_slots=allow_set,
+            )
+            seed_set = set(seed_slots)
+            carrier_list = [s for s in rec_slots if s not in seed_set]
+            out["recalled"] = rec_slots
+            out["carriers"] = carrier_list
+            out["used_carriers"] = list(rec_slots)
+            out["scores"] = kw_scores
+            out["active_masks"] = act_masks
+            if query_slot_hint is not None:
+                out["used_pattern_hint"] = True
+            if int(steps) > 0 and not carrier_list:
+                out["n_no_edge"] = 1
+            out["audit"] = {
+                "anchors": list(out["anchors"]),
+                "used_carriers": list(out["used_carriers"]),
+                "traversed_edges": kw_edges,
+                "anchor_slot": int(ref_slot),
+                "anchor_score": float(ref_score),
+                "n_anchor": len(seed_set),
+                "anchor_slots": sorted(seed_set),
+                "n_a1_new": len(carrier_list),
+                "n_carriers_total": len(carrier_list),
+                "n_a1_gated_out": 0,
+                "gate": 0.0,
+                "n_recalled": len(rec_slots),
+            }
+            return out
 
         _cw: Dict[int, float] = {}
 

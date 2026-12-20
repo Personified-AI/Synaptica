@@ -23,6 +23,10 @@ def _head_reduce(x: torch.Tensor) -> torch.Tensor:
 
 def _chunked_aggregate(module, query, key, value, attention_mask, scaling, dropout,
                        aggregator, block: int):
+    kv_collector = getattr(aggregator, "kv_collector", None)
+    if kv_collector is not None and callable(getattr(kv_collector, "observe", None)):
+        kv_collector.observe(module, query, key)
+
     batch, heads, n_rows, head_dim = query.shape
     groups = max(1, int(query.shape[1]) // int(key.shape[1]))
     out = torch.empty_like(query.transpose(1, 2), memory_format=torch.contiguous_format)
@@ -46,6 +50,9 @@ def _chunked_aggregate(module, query, key, value, attention_mask, scaling, dropo
     elif is_causal:
         rows = torch.arange(n_rows, device=query.device)
     add_prefix = getattr(aggregator, "add_causal_rows", None)
+    want_heads = bool(getattr(aggregator, "accepts_head_rows", False))
+    add_head_prefix = getattr(aggregator, "add_causal_head_rows", None) if want_heads else None
+    add_head_full = getattr(aggregator, "add_head_rows", None) if want_heads else None
     first_row = getattr(aggregator, "first_attention_row", 0)
     for start in range(0, n_rows, block):
         end = min(start + block, n_rows)
@@ -74,17 +81,28 @@ def _chunked_aggregate(module, query, key, value, attention_mask, scaling, dropo
 
         offset = max(start, first_row)
         if offset < end:
-            reduced = _head_reduce(probs[0, :, offset - start:])
-            if prefix_only and callable(add_prefix):
-                add_prefix(reduced, offset)
+            head_slice = probs[0, :, offset - start:]
+            if want_heads and (callable(add_head_prefix) or callable(add_head_full)):
+                if prefix_only and callable(add_head_prefix):
+                    add_head_prefix(head_slice, offset)
+                elif callable(add_head_full):
+                    if prefix_only and end < n_rows:
+                        tail = (head_slice[:, :, :1] * 0).expand(-1, -1, n_rows - end)
+                        head_slice = torch.cat((head_slice, tail), dim=2)
+                    add_head_full(head_slice, offset)
             else:
-                if prefix_only and end < n_rows:
-                    # Masked probabilities are zero, or NaN when a whole
-                    # softmax row is NaN.
-                    tail = (reduced[:, :1] * 0).expand(-1, n_rows - end)
-                    reduced = torch.cat((reduced, tail), dim=1)
-                aggregator.add_rows(reduced, offset)
-            del reduced
+                reduced = _head_reduce(head_slice)
+                if prefix_only and callable(add_prefix):
+                    add_prefix(reduced, offset)
+                else:
+                    if prefix_only and end < n_rows:
+                        # Masked probabilities are zero, or NaN when a whole
+                        # softmax row is NaN.
+                        tail = (reduced[:, :1] * 0).expand(-1, n_rows - end)
+                        reduced = torch.cat((reduced, tail), dim=1)
+                    aggregator.add_rows(reduced, offset)
+                del reduced
+            del head_slice
         if grouped:
             probs = probs.view(batch, kv_heads, groups * size, end)
         projected = torch.matmul(probs, v)

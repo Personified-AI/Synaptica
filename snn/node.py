@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -10,8 +10,23 @@ from torch import Tensor
 
 from ..ann.attention_graph import AttentionGraph
 
+
 def dest_in_prefix_is_attended(dest: int, src: int, prefix_len: int) -> bool:
     return int(dest) < int(prefix_len) <= int(src)
+
+
+def _coalesce_uint8_or(masks_ord: Tensor, inv: Tensor, n_uniq: int) -> Tensor:
+    if n_uniq <= 0 or masks_ord.numel() == 0:
+        return torch.empty((0,), dtype=torch.uint8, device=masks_ord.device)
+    dev = masks_ord.device
+    bits8 = torch.arange(8, device=dev, dtype=torch.uint8)
+    bit_mat = ((masks_ord.unsqueeze(1) >> bits8) & 1).to(torch.int32)
+    acc = torch.zeros((int(n_uniq), 8), dtype=torch.int32, device=dev)
+    acc.index_add_(0, inv, bit_mat)
+    packed = ((acc > 0).to(torch.int32) << bits8.to(torch.int32)).sum(dim=1)
+    out = packed.to(torch.uint8)
+    return torch.where(out == 0, torch.full_like(out, 0xFF), out)
+
 
 @dataclass
 class LateralConfig:
@@ -19,14 +34,14 @@ class LateralConfig:
     alpha: float = 1.0
     max_weight: float = 2.0
 
-    max_out_degree: int = 3
-    max_new_edges_per_segment: int = 1
+    max_out_degree: int = 6
+    max_new_edges_per_segment: int = 2
 
     lr: float = 10.0
 
     decay: float = 0.01
 
-    neg_gain: float = 1.0
+    neg_gain: float = 0.0
 
     attn_q: float = 0.25
 
@@ -55,7 +70,9 @@ class LateralConfig:
 
     @classmethod
     def from_json(cls, s: str) -> "LateralConfig":
-        return cls(**json.loads(s))
+        raw = json.loads(s)
+        valid = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in raw.items() if k in valid})
 
 class LateralState:
 
@@ -66,6 +83,8 @@ class LateralState:
         cfg: Optional[LateralConfig] = None,
         *,
         node: Optional[Any] = None,
+        src_masks: Optional[Tensor] = None,
+        dst_masks: Optional[Tensor] = None,
     ) -> None:
         cfg = cfg or LateralConfig()
         if index.dim() != 2 or index.shape[0] != 2:
@@ -77,12 +96,28 @@ class LateralState:
         self.device = index.device
         self.index = index.long().to(self.device)
         self.values = values.float().to(self.device)
+        n_e = int(self.values.numel())
+        if src_masks is None:
+            self.src_masks = torch.full((n_e,), 0xFF, dtype=torch.uint8, device=self.device)
+        else:
+            sm = torch.as_tensor(src_masks, dtype=torch.uint8, device=self.device).reshape(-1)
+            if int(sm.numel()) != n_e:
+                raise ValueError("src_masks 长度必须等于 values")
+            self.src_masks = torch.where(sm == 0, torch.full_like(sm, 0xFF), sm)
+        if dst_masks is None:
+            self.dst_masks = torch.full((n_e,), 0xFF, dtype=torch.uint8, device=self.device)
+        else:
+            dm = torch.as_tensor(dst_masks, dtype=torch.uint8, device=self.device).reshape(-1)
+            if int(dm.numel()) != n_e:
+                raise ValueError("dst_masks 长度必须等于 values")
+            self.dst_masks = torch.where(dm == 0, torch.full_like(dm, 0xFF), dm)
 
-        self.weak = torch.zeros(self.values.numel(), dtype=torch.bool, device=self.device)
+        self.weak = torch.zeros(n_e, dtype=torch.bool, device=self.device)
 
         self.neg_index = torch.zeros(2, 0, dtype=torch.long, device=self.device)
         self.neg_values = torch.zeros(0, dtype=torch.float32, device=self.device)
         self._csr_cache: Optional[Tuple[Tensor, Tensor, Tensor]] = None
+        self._csr_mask_cache: Optional[Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]] = None
         self._neg_csr_cache: Optional[Tuple[Tensor, Tensor, Tensor]] = None
         self._standalone_slots = (
             (int(self.index.max().item()) + 1) if self.index.numel() else 1
@@ -196,13 +231,20 @@ class LateralState:
             for s, d in zip(self.index[0].tolist(), self.index[1].tolist())
         ]
 
-    def _csr(self) -> Tuple[Tensor, Tensor, Tensor]:
-        if self._csr_cache is None:
+    def _invalidate_pos_csr(self) -> None:
+        self._csr_cache = None
+        self._csr_mask_cache = None
+
+    def _csr_masked(self) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        if self._csr_mask_cache is None:
             if self.num_edges == 0:
-                self._csr_cache = (
+                z_u8 = torch.zeros(0, dtype=torch.uint8, device=self.device)
+                self._csr_mask_cache = (
                     torch.zeros(self.num_slots + 1, dtype=torch.long, device=self.device),
                     torch.zeros(0, dtype=torch.long, device=self.device),
                     torch.zeros(0, dtype=self.values.dtype, device=self.device),
+                    z_u8,
+                    z_u8.clone(),
                 )
             else:
                 order = torch.argsort(self.index[0], stable=True)
@@ -211,7 +253,19 @@ class LateralState:
                     torch.zeros(1, dtype=torch.long, device=self.device),
                     torch.bincount(src, minlength=self.num_slots).cumsum(0),
                 ])
-                self._csr_cache = (indptr, self.index[1][order], self.values[order])
+                self._csr_mask_cache = (
+                    indptr,
+                    self.index[1][order],
+                    self.values[order],
+                    self.src_masks[order],
+                    self.dst_masks[order],
+                )
+            self._csr_cache = self._csr_mask_cache[:3]
+        return self._csr_mask_cache
+
+    def _csr(self) -> Tuple[Tensor, Tensor, Tensor]:
+        if self._csr_cache is None:
+            self._csr_masked()
         return self._csr_cache
 
     def _neg_csr(self) -> Tuple[Tensor, Tensor, Tensor]:
@@ -338,37 +392,51 @@ class LateralState:
         dest: List[int] = []
         src: List[int] = []
         vals: List[float] = []
-        for d, s, w in graph.edges():
+        d_masks: List[int] = []
+        s_masks: List[int] = []
+        sub_edges = (
+            graph.subspan_edges()
+            if callable(getattr(graph, "subspan_edges", None))
+            else [(d, s, w, 0xFF, 0xFF) for d, s, w in graph.edges()]
+        )
+        for d, s, w, dm, sm in sub_edges:
             gd, gs = slot_index[int(d)], slot_index[int(s)]
             if gd == gs:
                 continue
             dest.append(gd)
             src.append(gs)
-            vals.append(float(w))
+            vals.append(float(w) * a)
+            d_masks.append(int(dm) & 0xFF)
+            s_masks.append(int(sm) & 0xFF)
 
         if not dest:
             return {"created": 0, "skipped_existing": 0, "capped": 0}
 
-        vals = [v * a for v in vals]
-
         capped = 0
         if int(max_new_per_segment) > 0 and pl > 0 and pl < len(slot_index):
-            keep_d, keep_s, keep_v = [], [], []
-            per_new: Dict[int, List[Tuple[float, int, int, float]]] = {}
-            for d, s, v in zip(dest, src, vals):
-                if dest_in_prefix_is_attended(d, s, pl):
-
-                    per_new.setdefault(int(s), []).append((abs(float(v)), d, s, v))
+            loc_pos = {slot_index[i]: i for i in range(len(slot_index))}
+            keep_d, keep_s, keep_v, keep_dm, keep_sm = [], [], [], [], []
+            per_new: Dict[int, List[Tuple[float, int, int, float, int, int]]] = {}
+            for d, s, v, dm, sm in zip(dest, src, vals, d_masks, s_masks):
+                ld = loc_pos.get(d, pl)
+                ls = loc_pos.get(s, 0)
+                if dest_in_prefix_is_attended(ld, ls, pl):
+                    per_new.setdefault(int(s), []).append((abs(float(v)), d, s, v, dm, sm))
                 else:
                     keep_d.append(d)
                     keep_s.append(s)
                     keep_v.append(v)
+                    keep_dm.append(dm)
+                    keep_sm.append(sm)
             cap = int(max_new_per_segment)
             for _src, items in per_new.items():
                 if len(items) <= cap:
-                    keep_d.extend(x[1] for x in items)
-                    keep_s.extend(x[2] for x in items)
-                    keep_v.extend(x[3] for x in items)
+                    for x in items:
+                        keep_d.append(x[1])
+                        keep_s.append(x[2])
+                        keep_v.append(x[3])
+                        keep_dm.append(x[4])
+                        keep_sm.append(x[5])
                 else:
                     items.sort(key=lambda kv: -kv[0])
                     capped += len(items) - cap
@@ -376,27 +444,59 @@ class LateralState:
                         keep_d.append(x[1])
                         keep_s.append(x[2])
                         keep_v.append(x[3])
-            dest, src, vals = keep_d, keep_s, keep_v
+                        keep_dm.append(x[4])
+                        keep_sm.append(x[5])
+            dest, src, vals, d_masks, s_masks = keep_d, keep_s, keep_v, keep_dm, keep_sm
 
-        st = self.add_laterals(dest, src, vals, mode=mode)
+        st = self.add_laterals(
+            dest,
+            src,
+            vals,
+            mode=mode,
+            src_masks=s_masks,
+            dst_masks=d_masks,
+        )
         st["capped"] = int(capped)
         return st
 
     @torch.no_grad()
-    def add_laterals(self, dest, src, values, *, mode: str = "add",
-                     weak: bool = False) -> Dict[str, int]:
+    def add_laterals(
+        self,
+        dest,
+        src,
+        values,
+        *,
+        mode: str = "add",
+        weak: bool = False,
+        src_masks: Optional[Any] = None,
+        dst_masks: Optional[Any] = None,
+    ) -> Dict[str, int]:
         if mode not in ("add", "create_only"):
             raise ValueError("mode 必须是 'add' | 'create_only'")
         _neg_n = 0
         dest = torch.as_tensor(dest, dtype=torch.long, device=self.device).reshape(-1)
         src = torch.as_tensor(src, dtype=torch.long, device=self.device).reshape(-1)
-        vals = torch.as_tensor(values, dtype=torch.float32, device=self.device).reshape(
-            -1
-        )
+        vals = torch.as_tensor(values, dtype=torch.float32, device=self.device).reshape(-1)
         if dest.numel() == 0:
             return {"created": 0, "skipped_existing": 0}
         if not (dest.numel() == src.numel() == vals.numel()):
             raise ValueError("dest / src / values 长度必须一致")
+        n_in = int(dest.numel())
+        if src_masks is None:
+            sm = torch.full((n_in,), 0xFF, dtype=torch.uint8, device=self.device)
+        else:
+            sm = torch.as_tensor(src_masks, dtype=torch.uint8, device=self.device).reshape(-1)
+            if int(sm.numel()) != n_in:
+                raise ValueError("src_masks 长度不匹配")
+            sm = torch.where(sm == 0, torch.full_like(sm, 0xFF), sm)
+        if dst_masks is None:
+            dm = torch.full((n_in,), 0xFF, dtype=torch.uint8, device=self.device)
+        else:
+            dm = torch.as_tensor(dst_masks, dtype=torch.uint8, device=self.device).reshape(-1)
+            if int(dm.numel()) != n_in:
+                raise ValueError("dst_masks 长度不匹配")
+            dm = torch.where(dm == 0, torch.full_like(dm, 0xFF), dm)
+
         self.ensure_slots(max(int(dest.max()), int(src.max())) + 1)
         old_max = int(self.index.max().item()) if self.num_edges > 0 else -1
         new_min = min(int(dest.min().item()), int(src.min().item()))
@@ -405,16 +505,23 @@ class LateralState:
         if new_min > old_max and not has_neg_in_add:
             skipped = 0
             if mode == "create_only":
-                seen = set()
-                keep_new = []
+                seen: Dict[Tuple[int, int], int] = {}
+                keep_new: List[int] = []
+                sm_l = sm.tolist()
+                dm_l = dm.tolist()
                 for i, k in enumerate(zip(src.tolist(), dest.tolist())):
-                    if k in seen:
+                    prev_i = seen.get(k)
+                    if prev_i is not None:
                         skipped += 1
+                        sm_l[prev_i] = int(sm_l[prev_i]) | int(sm_l[i])
+                        dm_l[prev_i] = int(dm_l[prev_i]) | int(dm_l[i])
                         continue
-                    seen.add(k)
+                    seen[k] = i
                     keep_new.append(i)
                 if not keep_new:
                     return {"created": 0, "skipped_existing": skipped}
+                sm = torch.tensor([sm_l[i] for i in keep_new], dtype=torch.uint8, device=self.device)
+                dm = torch.tensor([dm_l[i] for i in keep_new], dtype=torch.uint8, device=self.device)
                 dest, src, vals = dest[keep_new], src[keep_new], vals[keep_new]
 
             created_n = int(dest.numel())
@@ -422,87 +529,138 @@ class LateralState:
             keys = src * n_loc + dest
             order = torch.argsort(keys, stable=True)
             uk, inv = torch.unique_consecutive(keys[order], return_inverse=True)
-            uv = torch.zeros(int(uk.numel()), dtype=torch.float32, device=self.device)
+            n_uk = int(uk.numel())
+            uv = torch.zeros(n_uk, dtype=torch.float32, device=self.device)
             uv.index_add_(0, inv, vals[order])
             uv = uv.clamp(-self._neg_cap(), self.cfg.max_weight)
-            uw = torch.full((int(uk.numel()),), bool(weak), dtype=torch.bool, device=self.device)
+            uw = torch.full((n_uk,), bool(weak), dtype=torch.bool, device=self.device)
+            usm = _coalesce_uint8_or(sm[order], inv, n_uk)
+            udm = _coalesce_uint8_or(dm[order], inv, n_uk)
 
             nz = uv != 0
-            uk, uv, uw = uk[nz], uv[nz], uw[nz]
+            uk, uv, uw, usm, udm = uk[nz], uv[nz], uw[nz], usm[nz], udm[nz]
             us = torch.div(uk, n_loc, rounding_mode="floor")
             ud = uk % n_loc
 
             cap_deg = int(self.cfg.max_out_degree)
             if cap_deg > 0 and uk.numel() > 0:
-                rows: Dict[int, List[Tuple[int, int, float, bool]]] = {}
-                for s_i, d_i, v_i, w_i in zip(us.tolist(), ud.tolist(), uv.tolist(), uw.tolist()):
-                    rows.setdefault(int(s_i), []).append((int(d_i), int(s_i), float(v_i), bool(w_i)))
-                kd, ks, kv, kw = [], [], [], []
+                rows: Dict[int, List[Tuple[int, int, float, bool, int, int]]] = {}
+                for s_i, d_i, v_i, w_i, sm_i, dm_i in zip(
+                    us.tolist(), ud.tolist(), uv.tolist(), uw.tolist(), usm.tolist(), udm.tolist()
+                ):
+                    rows.setdefault(int(s_i), []).append(
+                        (int(d_i), int(s_i), float(v_i), bool(w_i), int(sm_i), int(dm_i))
+                    )
+                kd, ks, kv, kw, ksm, kdm = [], [], [], [], [], []
                 for _s, row in rows.items():
                     pos = [t for t in row if t[2] > 0]
                     neg = [t for t in row if t[2] <= 0]
                     pos.sort(key=lambda kv_t: -abs(kv_t[2]))
                     neg.sort(key=lambda kv_t: -abs(kv_t[2]))
-                    for d_i, s_i, v_i, w_i in pos[:cap_deg] + neg:
+                    for d_i, s_i, v_i, w_i, sm_i, dm_i in pos[:cap_deg] + neg:
                         kd.append(d_i)
                         ks.append(s_i)
                         kv.append(v_i)
                         kw.append(w_i)
+                        ksm.append(sm_i)
+                        kdm.append(dm_i)
                 new_idx = torch.tensor([ks, kd], dtype=torch.long, device=self.device)
                 new_val = torch.tensor(kv, dtype=torch.float32, device=self.device)
                 new_wk = torch.tensor(kw, dtype=torch.bool, device=self.device)
+                new_sm = torch.tensor(ksm, dtype=torch.uint8, device=self.device)
+                new_dm = torch.tensor(kdm, dtype=torch.uint8, device=self.device)
             else:
                 new_idx = torch.stack([us, ud], dim=0)
                 new_val = uv
                 new_wk = uw
+                new_sm = usm
+                new_dm = udm
 
             if self.num_edges == 0:
                 self.index = new_idx
                 self.values = new_val
                 self.weak = new_wk
+                self.src_masks = new_sm
+                self.dst_masks = new_dm
             else:
                 self.index = torch.cat([self.index, new_idx], dim=1)
                 self.values = torch.cat([self.values, new_val], dim=0)
                 self.weak = torch.cat([self.weak, new_wk], dim=0)
-            self._csr_cache = None
+                self.src_masks = torch.cat([self.src_masks, new_sm], dim=0)
+                self.dst_masks = torch.cat([self.dst_masks, new_dm], dim=0)
+            self._invalidate_pos_csr()
             return {"created": created_n, "skipped_existing": int(skipped)}
-        if mode == "add" and bool((vals < 0).any()):
 
+        if mode == "add" and bool((vals < 0).any()):
             _m2 = vals < 0
             _neg_n = self._neg_merge_add(dest[_m2], src[_m2], vals[_m2])
-            dest, src, vals = dest[~_m2], src[~_m2], vals[~_m2]
+            keep_p = ~_m2
+            dest, src, vals, sm, dm = dest[keep_p], src[keep_p], vals[keep_p], sm[keep_p], dm[keep_p]
             if dest.numel() == 0:
                 return {"created": 0, "skipped_existing": 0, "neg_total": _neg_n}
+
         skipped = 0
         if mode == "create_only":
-            have = set(zip(self.index[0].tolist(), self.index[1].tolist()))
-            seen = set()
+            have_idx = {
+                (int(s_), int(d_)): idx_e
+                for idx_e, (s_, d_) in enumerate(zip(self.index[0].tolist(), self.index[1].tolist()))
+            }
+            seen_new: Dict[Tuple[int, int], int] = {}
             keep_new = []
+            sm_l = sm.tolist()
+            dm_l = dm.tolist()
             for i, k in enumerate(zip(src.tolist(), dest.tolist())):
-                if k in have or k in seen:
+                ex_e = have_idx.get(k)
+                if ex_e is not None:
                     skipped += 1
+                    self.src_masks[ex_e] = self.src_masks[ex_e] | int(sm_l[i])
+                    self.dst_masks[ex_e] = self.dst_masks[ex_e] | int(dm_l[i])
                     continue
-                seen.add(k)
+                prev_new = seen_new.get(k)
+                if prev_new is not None:
+                    skipped += 1
+                    sm_l[prev_new] = int(sm_l[prev_new]) | int(sm_l[i])
+                    dm_l[prev_new] = int(dm_l[prev_new]) | int(dm_l[i])
+                    continue
+                seen_new[k] = i
                 keep_new.append(i)
             if not keep_new:
+                self._invalidate_pos_csr()
                 return {"created": 0, "skipped_existing": skipped}
+            sm = torch.tensor([sm_l[i] for i in keep_new], dtype=torch.uint8, device=self.device)
+            dm = torch.tensor([dm_l[i] for i in keep_new], dtype=torch.uint8, device=self.device)
             dest, src, vals = dest[keep_new], src[keep_new], vals[keep_new]
-        idx = torch.cat([self.index, torch.stack([src, dest], dim=0)], dim=1)
-        val = torch.cat([self.values, vals], dim=0)
-        wf = torch.cat([self.weak.float(),
-                        torch.full((int(vals.numel()),), float(bool(weak)),
-                                   device=self.device)])
-        mat = torch.sparse_coo_tensor(
-            idx, val, (self.num_slots, self.num_slots), device=self.device
-        ).coalesce()
-        wmat = torch.sparse_coo_tensor(
-            idx, wf, (self.num_slots, self.num_slots), device=self.device
-        ).coalesce()
-        self.index = mat.indices()
-        self.values = mat.values()
-        self.values = self.values.clamp(-self._neg_cap(), self.cfg.max_weight)
-        self.weak = wmat.values() > 0
-        self._csr_cache = None
+
+        all_src = torch.cat([self.index[0], src], dim=0)
+        all_dst = torch.cat([self.index[1], dest], dim=0)
+        all_val = torch.cat([self.values, vals], dim=0)
+        all_wf = torch.cat([
+            self.weak.to(torch.int32),
+            torch.full((int(vals.numel()),), int(bool(weak)), dtype=torch.int32, device=self.device),
+        ], dim=0)
+        all_sm = torch.cat([self.src_masks, sm], dim=0)
+        all_dm = torch.cat([self.dst_masks, dm], dim=0)
+
+        n_tot = max(int(self.num_slots), int(all_src.max().item()) + 1, int(all_dst.max().item()) + 1)
+        keys = all_src * n_tot + all_dst
+        order = torch.argsort(keys, stable=True)
+        uk, inv = torch.unique_consecutive(keys[order], return_inverse=True)
+        n_uk = int(uk.numel())
+
+        uv = torch.zeros(n_uk, dtype=torch.float32, device=self.device)
+        uv.index_add_(0, inv, all_val[order])
+        uv = uv.clamp(-self._neg_cap(), self.cfg.max_weight)
+        uw_acc = torch.zeros(n_uk, dtype=torch.int32, device=self.device)
+        uw_acc.index_add_(0, inv, all_wf[order])
+
+        us = torch.div(uk, n_tot, rounding_mode="floor")
+        ud = uk % n_tot
+        self.index = torch.stack([us, ud], dim=0)
+        self.values = uv
+        self.weak = uw_acc > 0
+        self.src_masks = _coalesce_uint8_or(all_sm[order], inv, n_uk)
+        self.dst_masks = _coalesce_uint8_or(all_dm[order], inv, n_uk)
+        self._invalidate_pos_csr()
         self._prune_zero()
         self.enforce_degree()
         return {"created": int(dest.numel()), "skipped_existing": int(skipped)}
@@ -640,6 +798,8 @@ class LateralState:
             self.index = self.index[:, keep]
             self.values = self.values[keep]
             self.weak = self.weak[keep]
+            self.src_masks = self.src_masks[keep]
+            self.dst_masks = self.dst_masks[keep]
         n_to_pos = 0
         if int(self.neg_values.numel()) and bool((self.neg_values > 0).any()):
             _mv = self.neg_values > 0
@@ -667,6 +827,9 @@ class LateralState:
                 self.weak = torch.cat([self.weak,
                                        torch.zeros(len(_new_d), dtype=self.weak.dtype,
                                                    device=self.device)])
+                full_m = torch.full((len(_new_d),), 0xFF, dtype=torch.uint8, device=self.device)
+                self.src_masks = torch.cat([self.src_masks, full_m])
+                self.dst_masks = torch.cat([self.dst_masks, full_m.clone()])
             n_to_pos = len(_new_d)
         stats["n_flipped_to_neg"] = float(n_to_neg)
         stats["n_flipped_to_pos"] = float(n_to_pos)
@@ -683,8 +846,10 @@ class LateralState:
                 self.index = self.index[:, keep]
                 self.values = self.values[keep]
                 self.weak = self.weak[keep]
+                self.src_masks = self.src_masks[keep]
+                self.dst_masks = self.dst_masks[keep]
             stats["n_dropped"] = float(n)
-        self._csr_cache = None
+        self._invalidate_pos_csr()
         self._neg_csr_cache = None
         return stats
 
@@ -766,37 +931,44 @@ class LateralState:
             self.index = self.index[:, keep]
             self.values = self.values[keep]
             self.weak = self.weak[keep]
-        self._csr_cache = None
+            self.src_masks = self.src_masks[keep]
+            self.dst_masks = self.dst_masks[keep]
+        self._invalidate_pos_csr()
         self._neg_csr_cache = None
 
     def enforce_degree(self, max_out_degree: Optional[int] = None) -> None:
         cap = int(self.cfg.max_out_degree if max_out_degree is None else max_out_degree)
         if cap <= 0 or self.num_edges == 0:
             return
-        rows: Dict[int, List[Tuple[int, int, float, bool]]] = {}
-        for s, d, v, wk in zip(
-            self.index[0].tolist(), self.index[1].tolist(),
-            self.values.tolist(), self.weak.tolist()
+        rows: Dict[int, List[Tuple[int, int, float, bool, int, int]]] = {}
+        for s, d, v, wk, sm, dm in zip(
+            self.index[0].tolist(),
+            self.index[1].tolist(),
+            self.values.tolist(),
+            self.weak.tolist(),
+            self.src_masks.tolist(),
+            self.dst_masks.tolist(),
         ):
-            rows.setdefault(int(s), []).append((int(d), int(s), float(v), bool(wk)))
-        keep_d, keep_s, keep_v, keep_w = [], [], [], []
+            rows.setdefault(int(s), []).append((int(d), int(s), float(v), bool(wk), int(sm), int(dm)))
+        keep_d, keep_s, keep_v, keep_w, keep_sm, keep_dm = [], [], [], [], [], []
         for _s, row in rows.items():
             pos = [t for t in row if t[2] > 0]
             neg = [t for t in row if t[2] <= 0]
             pos.sort(key=lambda kv: -abs(kv[2]))
             neg.sort(key=lambda kv: -abs(kv[2]))
-            for d, s, v, wk in pos[:cap] + neg:
+            for d, s, v, wk, sm, dm in pos[:cap] + neg:
                 keep_d.append(d)
                 keep_s.append(s)
                 keep_v.append(v)
                 keep_w.append(wk)
-        self.index = torch.tensor(
-            [keep_s, keep_d], dtype=torch.long, device=self.device
-        )
+                keep_sm.append(sm)
+                keep_dm.append(dm)
+        self.index = torch.tensor([keep_s, keep_d], dtype=torch.long, device=self.device)
         self.values = torch.tensor(keep_v, dtype=torch.float32, device=self.device)
         self.weak = torch.tensor(keep_w, dtype=torch.bool, device=self.device)
-        self._csr_cache = None
-
+        self.src_masks = torch.tensor(keep_sm, dtype=torch.uint8, device=self.device)
+        self.dst_masks = torch.tensor(keep_dm, dtype=torch.uint8, device=self.device)
+        self._invalidate_pos_csr()
 
     def ensure_slots(self, num_slots: int) -> None:
         if self.node is not None:
@@ -804,13 +976,15 @@ class LateralState:
         n = int(num_slots)
         if n > int(self._standalone_slots):
             self._standalone_slots = n
-            self._csr_cache = None
+            self._invalidate_pos_csr()
             self._neg_csr_cache = None
 
     def state_dict(self) -> Dict[str, Any]:
         return {
             "index": self.index.detach().cpu(),
             "values": self.values.detach().cpu(),
+            "src_masks": self.src_masks.detach().cpu(),
+            "dst_masks": self.dst_masks.detach().cpu(),
             "neg_index": self.neg_index.detach().cpu(),
             "neg_values": self.neg_values.detach().cpu(),
             "edge_order": "src_dest",
@@ -832,7 +1006,14 @@ class LateralState:
             index = index.flip(0)
             if neg_index is not None and int(neg_index.shape[1]):
                 neg_index = neg_index.flip(0)
-        lat = cls(index, state["values"], cfg, node=node)
+        lat = cls(
+            index,
+            state["values"],
+            cfg,
+            node=node,
+            src_masks=state.get("src_masks"),
+            dst_masks=state.get("dst_masks"),
+        )
         if neg_index is not None and int(neg_index.shape[1]):
             lat.neg_index = neg_index.long().to(lat.device)
             lat.neg_values = state["neg_values"].float().to(lat.device)
@@ -883,7 +1064,14 @@ class SynapticaNode:
             if lateral.device != self.mem.device:
                 lateral.index = lateral.index.to(self.mem.device)
                 lateral.values = lateral.values.to(self.mem.device)
+                lateral.weak = lateral.weak.to(self.mem.device)
+                lateral.src_masks = lateral.src_masks.to(self.mem.device)
+                lateral.dst_masks = lateral.dst_masks.to(self.mem.device)
+                lateral.neg_index = lateral.neg_index.to(self.mem.device)
+                lateral.neg_values = lateral.neg_values.to(self.mem.device)
                 lateral.device = self.mem.device
+                lateral._invalidate_pos_csr()
+                lateral._neg_csr_cache = None
         self.lateral = lateral
         return lateral
 
@@ -928,7 +1116,7 @@ class SynapticaNode:
         )
         self.output_size = new_size
         if self.lateral is not None:
-            self.lateral._csr_cache = None
+            self.lateral._invalidate_pos_csr()
             self.lateral._neg_csr_cache = None
         return True
 

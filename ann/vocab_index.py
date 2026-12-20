@@ -25,7 +25,7 @@ __all__ = [
 ]
 
 _CONNECTOR_CHARS = frozenset({"-", "_", "/", ":", "'", "\u2019", "="})
-FORMAT_VERSION = "synaptica-vocab-index/4"
+FORMAT_VERSION = "synaptica-vocab-index/5"
 _PROCESS_CACHE: "OrderedDict[str, VocabIndex]" = OrderedDict()
 _PROCESS_CACHE_MAX = 4
 
@@ -54,13 +54,13 @@ def morph_units(piece: str) -> float:
 @dataclass(frozen=True)
 class VocabIndexConfig:
     n_isotropy_pcs: int = 8
-    hub_ref_size: int = 4096
-    hub_top_k: int = 24
-    hub_skip_k: int = 3
+    hub_ref_size: int = 0
+    hub_top_k: int = 384
+    hub_skip_k: int = 48
     semantic_theta: float = 0.185
     semantic_top_k: int = 20
     affix_weight: float = 0.85
-    seed_gate_min: float = 0.30
+    seed_gate_min: float = 0.18
     max_postings_per_seed: int = 16384
     fallback_tail_slots: int = 2048
     seed: int = 20240315
@@ -310,25 +310,60 @@ class VocabIndex:
 
         if int(valid_tids.numel()) > 0:
             n_val = int(valid_tids.numel())
-            ref_n = min(int(c.hub_ref_size), n_val)
-            valid_mask_t = torch.from_numpy(valid_mask_np)
-            perm_ref = torch.randperm(v, generator=gen)
-            ref_sel = perm_ref[valid_mask_t[perm_ref]][:ref_n]
-            ref_mat = e_iso_f16.index_select(0, ref_sel).float()
+            use_full_ref = int(c.hub_ref_size) <= 0 or int(c.hub_ref_size) >= n_val
+            if use_full_ref:
+                ref_n = n_val
+                ref_sel = valid_tids
+            else:
+                ref_n = int(c.hub_ref_size)
+                valid_mask_t = torch.from_numpy(valid_mask_np)
+                perm_ref = torch.randperm(v, generator=gen)
+                ref_sel = perm_ref[valid_mask_t[perm_ref]][:ref_n]
 
-            top_k = min(int(c.hub_top_k), ref_n)
-            skip_k = min(int(c.hub_skip_k), max(0, top_k - 1))
+            top_k = min(int(c.hub_top_k), max(2, ref_n // 6) if ref_n >= 12 else ref_n)
+            if int(c.hub_top_k) > 0 and top_k < int(c.hub_top_k):
+                scaled_skip = int(round(float(c.hub_skip_k) * float(top_k) / float(c.hub_top_k)))
+            else:
+                scaled_skip = int(c.hub_skip_k)
+            min_skip = 1 if (use_full_ref and top_k > 1) else 0
+            skip_k = min(max(min_skip, scaled_skip), max(0, top_k - 1))
             hub_vals = torch.zeros((n_val,), dtype=torch.float32)
 
-            for i0 in range(0, n_val, chunk):
-                i1 = min(n_val, i0 + chunk)
-                sub_ids = valid_tids[i0:i1]
-                sims = e_iso_f16.index_select(0, sub_ids).float() @ ref_mat.t()
-                if top_k > 1:
-                    tk = sims.topk(top_k, dim=1).values[:, skip_k:]
-                    hub_vals[i0:i1] = tk.mean(dim=1)
-                else:
-                    hub_vals[i0:i1] = sims.mean(dim=1)
+            comp_dev = emb_weight.device if emb_weight.is_cuda else torch.device("cpu")
+            if comp_dev.type == "cuda":
+                row_step = 4096
+                ref_mat = e_iso_f16.index_select(0, ref_sel).to(device=comp_dev, dtype=torch.float16)
+                for i0 in range(0, n_val, row_step):
+                    i1 = min(n_val, i0 + row_step)
+                    sub_m = e_iso_f16.index_select(0, valid_tids[i0:i1]).to(device=comp_dev, dtype=torch.float16)
+                    sims = sub_m @ ref_mat.t()
+                    if top_k > 1:
+                        tk = sims.topk(top_k, dim=1).values[:, skip_k:].float()
+                        hub_vals[i0:i1] = tk.mean(dim=1).to("cpu")
+                    else:
+                        hub_vals[i0:i1] = sims.float().mean(dim=1).to("cpu")
+                del ref_mat
+            elif ref_n >= 16384:
+                row_step = 2048
+                ref_mat = e_iso_f16.index_select(0, ref_sel).to(torch.bfloat16)
+                for i0 in range(0, n_val, row_step):
+                    i1 = min(n_val, i0 + row_step)
+                    sims = e_iso_f16.index_select(0, valid_tids[i0:i1]).to(torch.bfloat16) @ ref_mat.t()
+                    if top_k > 1:
+                        tk = sims.topk(top_k, dim=1).values[:, skip_k:].float()
+                        hub_vals[i0:i1] = tk.mean(dim=1)
+                    else:
+                        hub_vals[i0:i1] = sims.float().mean(dim=1)
+            else:
+                ref_mat = e_iso_f16.index_select(0, ref_sel).float()
+                for i0 in range(0, n_val, chunk):
+                    i1 = min(n_val, i0 + chunk)
+                    sims = e_iso_f16.index_select(0, valid_tids[i0:i1]).float() @ ref_mat.t()
+                    if top_k > 1:
+                        tk = sims.topk(top_k, dim=1).values[:, skip_k:]
+                        hub_vals[i0:i1] = tk.mean(dim=1)
+                    else:
+                        hub_vals[i0:i1] = sims.mean(dim=1)
 
             mu_h = float(hub_vals.median().item())
             mad_h = float((hub_vals - mu_h).abs().median().item())

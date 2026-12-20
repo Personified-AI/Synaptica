@@ -10,10 +10,44 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import torch
 
-__all__ = ["MemoryFile", "MemoryFileError"]
+__all__ = [
+    "MemoryFile",
+    "MemoryFileError",
+    "pack_edge_slots_and_masks",
+    "unpack_edge_slots_and_masks",
+]
 
 _MAGIC = b"SYN8FILE"
 _VERSION = 1
+_SLOT_LO_MASK = (1 << 56) - 1
+
+
+def pack_edge_slots_and_masks(
+    slots: Any,
+    masks: Optional[Any] = None,
+) -> np.ndarray:
+    sl = np.asarray(
+        slots.detach().to("cpu") if isinstance(slots, torch.Tensor) else slots,
+        dtype=np.uint64,
+    ).reshape(-1) & np.uint64(_SLOT_LO_MASK)
+    if masks is None:
+        return sl
+    mk = np.asarray(
+        masks.detach().to("cpu") if isinstance(masks, torch.Tensor) else masks,
+        dtype=np.uint64,
+    ).reshape(-1) & np.uint64(0xFF)
+    if mk.size != sl.size:
+        raise MemoryFileError(f"边掩码长度不匹配：{mk.size} vs {sl.size}")
+    hi = np.where(mk == np.uint64(0xFF), np.uint64(0), mk)
+    return sl | (hi << np.uint64(56))
+
+
+def unpack_edge_slots_and_masks(packed: Any) -> Tuple[np.ndarray, np.ndarray]:
+    arr = np.asarray(packed, dtype=np.uint64).reshape(-1)
+    slots = (arr & np.uint64(_SLOT_LO_MASK)).astype(np.int64, copy=True)
+    hi = ((arr >> np.uint64(56)) & np.uint64(0xFF)).astype(np.uint8)
+    masks = np.where(hi == np.uint8(0), np.uint8(0xFF), hi).astype(np.uint8, copy=False)
+    return slots, masks
 _HDR_SIZE = 256
 _COMMIT_OFFS = (16, 128)
 _COMMIT_BODY = struct.Struct("<QQQQQQQQQQQQQ")
@@ -244,6 +278,26 @@ class MemoryFile:
             _pwrite(self._fd, data, off)
             self._size = off + len(data)
         return off
+
+    def append_blob(self, data: Union[bytes, memoryview]) -> Tuple[int, int, int]:
+        mv = memoryview(data)
+        n = len(mv)
+        if n == 0:
+            return 0, 0, 0
+        crc = zlib.crc32(mv) & 0xFFFFFFFF
+        off = self._append(mv)
+        return int(off), int(n), int(crc)
+
+    def read_blob(self, off: int, n: int, crc: Optional[int] = None) -> bytes:
+        off_i, n_i = int(off), int(n)
+        if n_i <= 0:
+            return b""
+        if off_i < _HDR_SIZE or off_i + n_i > int(self._size):
+            raise MemoryFileError(f"二进制块越界：偏移 {off_i}，长度 {n_i}")
+        buf = self._read(off_i, n_i)
+        if crc is not None and (zlib.crc32(buf) & 0xFFFFFFFF) != (int(crc) & 0xFFFFFFFF):
+            raise MemoryFileError("二进制块 CRC 校验失败")
+        return buf
 
     def append_segment(self, slot: int, ids: Sequence[int], bitmap: Optional[bytes]) -> None:
         s = int(slot)

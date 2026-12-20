@@ -1,20 +1,15 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Sequence, Tuple
+from contextlib import contextmanager
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
+from torch import Tensor
 
 from ..attention_graph import validate_span_intervals
 
 
-def capture_chunked(backend, input_ids, layer: int, spans, attn_cfg,
-                    row_block: int, attention_mask):
-    from ..attention_graph import SegmentAggregator
-    from ..chunked_attn import chunked_attention_multi as _chunked_attention_multi
-
-    n_rows = int(input_ids.shape[-1])
-    aggregator = SegmentAggregator(spans, attn_cfg, num_rows=n_rows, defer_host=True)
-
+def _backend_configs(backend: Any):
     cfgs = []
     for _owner in (getattr(backend, "model", None),
                    getattr(backend, "text_model", None)):
@@ -23,15 +18,119 @@ def capture_chunked(backend, input_ids, layer: int, spans, attn_cfg,
             cfgs.append(_c)
     if not cfgs:
         cfgs = [backend.text_model.config]
-    with _chunked_attention_multi(cfgs, int(layer), aggregator,
-                                  block=int(row_block)):
-        hidden = backend.truncated_hidden(input_ids, int(layer),
-                                          attention_mask=attention_mask,
-                                          full_attn_mask=False)
+    return cfgs
+
+
+@contextmanager
+def _maybe_hook_rotary(backend: Any, kv_collector: Optional[Any]):
+    handle = None
+    if kv_collector is not None and bool(getattr(kv_collector, "pre_rope", False)):
+        tm = getattr(backend, "text_model", None)
+        rotary = getattr(tm, "rotary_emb", None) if tm is not None else None
+        if rotary is not None and callable(getattr(rotary, "register_forward_hook", None)):
+            handle = rotary.register_forward_hook(
+                lambda _mod, _inp, out: kv_collector.set_rotary(out)
+            )
+    try:
+        yield
+    finally:
+        if handle is not None:
+            handle.remove()
+
+
+def capture_chunked(
+    backend,
+    input_ids,
+    layer: int,
+    spans,
+    attn_cfg,
+    row_block: int,
+    attention_mask,
+    *,
+    sub_spans: Optional[Sequence[Tuple[int, int]]] = None,
+    sub_owners: Optional[Sequence[int]] = None,
+    sub_bits: Optional[Sequence[int]] = None,
+    token_valid_mask: Optional[Sequence[bool]] = None,
+    kv_collector: Optional[Any] = None,
+):
+    from ..attention_graph import SegmentAggregator
+    from ..chunked_attn import chunked_attention_multi as _chunked_attention_multi
+
+    n_rows = int(input_ids.shape[-1])
+    aggregator = SegmentAggregator(
+        spans,
+        attn_cfg,
+        num_rows=n_rows,
+        defer_host=True,
+        sub_spans=sub_spans,
+        sub_owners=sub_owners,
+        sub_bits=sub_bits,
+        token_valid_mask=token_valid_mask,
+        kv_collector=kv_collector,
+    )
+
+    cfgs = _backend_configs(backend)
+    with _maybe_hook_rotary(backend, kv_collector):
+        with _chunked_attention_multi(cfgs, int(layer), aggregator,
+                                      block=int(row_block)):
+            hidden = backend.truncated_hidden(input_ids, int(layer),
+                                              attention_mask=attention_mask,
+                                              full_attn_mask=False)
 
     if int(getattr(aggregator, "_rows_seen", 0)) <= 0:
         raise RuntimeError(f"段级聚合器未收到任何行（layer={int(layer)}, T={n_rows}）")
     return hidden, aggregator.finalize()
+
+
+class _QueryKVOnlyAggregator:
+
+    def __init__(self, kv_collector: Any, num_rows: int) -> None:
+        self.kv_collector = kv_collector
+        self.first_attention_row = int(num_rows)
+
+    def add_rows(self, rows: Tensor, offset: int = 0) -> None:
+        _ = (rows, offset)
+
+
+def capture_query_q(
+    backend: Any,
+    input_ids: Tensor,
+    layer: int,
+    *,
+    pre_rope: bool = True,
+    token_valid_mask: Optional[Sequence[bool]] = None,
+    row_block: int = 512,
+) -> Optional[Tensor]:
+    hook_fn = getattr(backend, "capture_query_q", None)
+    if callable(hook_fn):
+        return hook_fn(
+            input_ids,
+            int(layer),
+            pre_rope=bool(pre_rope),
+            token_valid_mask=token_valid_mask,
+            row_block=int(row_block),
+        )
+    if getattr(backend, "text_model", None) is None:
+        return None
+
+    from ..chunked_attn import chunked_attention_multi as _chunked_attention_multi
+    from ..kv_index import KVLayerCollector
+
+    ids_t = torch.as_tensor(input_ids, dtype=torch.long)
+    n_rows = int(ids_t.shape[-1])
+    if n_rows <= 0:
+        return None
+    collector = KVLayerCollector(
+        pre_rope=bool(pre_rope),
+        mode="query",
+        token_valid_mask=token_valid_mask,
+    )
+    agg = _QueryKVOnlyAggregator(collector, n_rows)
+    cfgs = _backend_configs(backend)
+    with _maybe_hook_rotary(backend, collector):
+        with _chunked_attention_multi(cfgs, int(layer), agg, block=int(row_block)):
+            backend.truncated_hidden(ids_t, int(layer), attention_mask=None, full_attn_mask=False)
+    return collector.query_q
 
 
 _SELF_CAUSAL_ATTN_IMPLS = frozenset({"sdpa"})

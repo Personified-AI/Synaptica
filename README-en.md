@@ -17,16 +17,16 @@ Providing an associative long-term memory and context expansion system for LLMs,
 
 ## Quick Start
 
-Requires PyTorch 2.x, `transformers>=4.56` (5.x for Qwen3.5), and a Hugging Face causal language model that returns the hidden states of an intermediate layer. Add `package/` to `PYTHONPATH` and import from `session`, `snn.memory` and `ann.llm.backend`; with the repository root on the path, import from `package.session` instead.
+Requires PyTorch 2.x, `transformers>=4.56` (5.x for Qwen3.5), and a Hugging Face causal language model that returns the hidden states of an intermediate layer. Add the **parent directory** of this package (e.g. cloned as `Synaptica/` or `package/` inside the repository root) to `PYTHONPATH` and import by package name:
 
 ```bash
 pip install -r requirements.txt
 ```
 
 ```python
-from session import Synaptica, SynapticaConfig
-from snn.memory import SynapticaMemory
-from ann.llm.backend import QwenBackend
+from package.session import Synaptica, SynapticaConfig
+from package.snn.memory import SynapticaMemory
+from package.ann.llm.backend import QwenBackend
 
 cfg = SynapticaConfig(
     device="cuda:0",
@@ -58,11 +58,12 @@ print(res.recalled[:10], res.context[:200])
 
 ![Synaptica workflow](assets/workflow-en.png)
 
-1. **Segment attention graph**: one forward pass per write block; attention of layer `layer` is aggregated per segment with `tokensum`. After the positional prior is removed, each row keeps `top-3` targets and each target at most `4` incoming edges, and edges are mirrored. For each attender, the target with the largest weight in its row receives negative edges to the remaining targets of that row, weighted by the relative drop within the row, with edge weights bounded by `2.0` in absolute value.
+1. **Intra-slot sub-span partitioning & attention graph**: segments are stored at `segment_tokens` granularity (default `64`) and partitioned internally along line breaks and punctuation boundaries into up to `8` routing sub-spans (`uint8` bitmask). Each write block prepends causal tri-horizon cross-block bridge slots (`write_bridge_slots` and `pinned_slots`) and runs a single forward pass, aggregating per-head attention at `layer` over sub-spans via Rényi-$\alpha$ (default $\alpha = 3$), causal column-IDF weighting, soft-floored row-peak normalization, and positional debiasing; source and destination sub-span masks are packed into the high 8 bits of `<QQf` edge endpoints in `.syn8`.
 2. **Isotropic vocabulary index**: static token embeddings are centered and stripped of their top-8 principal components (All-but-the-Top) into half-precision isotropic unit vectors, paired with per-token gates calibrated from morphological length and median background neighbor density, and cached on disk under a SHA-256 model-and-tokenizer fingerprint; segment writes maintain an incremental inverted posting index and active-lexicon prefix/suffix tries.
-3. **Sequence-aligned anchor retrieval**: query tokens expand through isotropic nearest neighbors and morphological prefix/suffix matches to prune candidates via the inverted posting index; bilateral token gates and cosine similarities form a local alignment matrix scored along diagonals by maximum positive contiguous run sum (diagonal Kadane), and query-span diversity with token deduplication selects seed anchors.
-4. **Spiking recall**: seed anchor scores initialize membrane potentials and propagate along lateral edges for `6` steps with `mem_t = 0.5·mem_{t-1} + L·s_{t-1}`. The firing threshold is `0.7×clamp(ref/u)`, where `u` is the attention mass of the slot and `ref` the median of positive masses over written slots; the spike amplitude equals the threshold and firing enters a hard refractory period. Fired segments are ranked by cumulative spike score and expanded with the configured neighbor radius.
-5. **Generation reward**: during question answering the decode attention mass is cut at its `25%` quantile; recalled segments at or above the cut count as rewarded and the rest as penalized: new lateral edges are created between rewarded segments of the current block, from question slots to carriers, and from question slots to rewarded segments; existing edges are modulated by `mass − cut`.
+3. **Sequence-aligned sub-span anchor retrieval**: query tokens expand through isotropic nearest neighbors and morphological prefix/suffix matches to prune candidates via the inverted posting index; bilateral token gates and cosine similarities form a local alignment matrix scored along diagonals by maximum positive contiguous run sum (diagonal Kadane), localizing both the matched candidate slot and its overlapping `uint8` sub-span bitmask before query-span diversity and token deduplication select seed anchors.
+4. **Multi-hop `k-WTA` spiking relay**: active sub-span bitmasks on seed anchors gate outgoing lateral edges (conducting when the active source mask intersects the edge's source mask), propagating unit relay spikes under per-hop `k-WTA` competition (`kwta_schedule`) and optional neighbor radius expansion. Setting `subspan_routing=False` selects whole-slot membrane-threshold propagation.
+5. **Streaming multi-head `Q·K` prototype index & complementary recall** (`enable_kv_index=True`, designed for deep layers of Full-NoPE / hybrid-NoPE models on zero-lexical-overlap cross-context association): during writes, extracts per-subspan `K` prototypes anchored to `Block-0` mean $\mu_0$ (`int8` residual direction, `fp16` residual norm, and exact running residual sum) alongside an Algorithm-R multi-token query reservoir (`Reservoir-32`); on query, lazily recenters prototypes via the running mean and recalibrates per-head background $B_{h,u}$ using the intensive mean partition $\bar{Z}$, selecting episode-spaced (`kv_min_slot_gap`) complementary anchors for multi-hop `k-WTA` relay merged into the recall prefix tree. Persisted inside the single `.syn8` file.
+6. **Generation reward**: during question answering the decode attention mass is cut at its `25%` quantile; recalled segments at or above the cut count as rewarded and the rest as penalized: new lateral edges are created between rewarded segments of the current block, from question slots to carriers, and from question slots to rewarded segments; existing edges are modulated by `mass − cut`.
 
 ## Benchmarks
 
@@ -85,7 +86,7 @@ All arguments are keyword arguments.
 | `write(ids)`                                                        | Shortcut for `run(ids, mode="write")`                                                                                                           |
 | `ask(ids, **kw)`                                                    | Shortcut for `run(ids, mode="qa", **kw)`, returns `AskResult`                                                                                   |
 | `run(ids, *, mode, question=None, question_span=None, system=None)` | `mode` is `"write"` or `"qa"`; `question` is placed after the recalled prefix and the current block; `system` goes to the backend chat template |
-| `reset()`                                                           | Clears memory, lateral edges and caches                                                                                                         |
+| `reset()`                                                           | Resets node membrane potentials and forward counter                                                                                             |
 | `stats(result=None)`                                                | Returns a statistics dict                                                                                                                       |
 | `state_dict()` / `load_state_dict(state)`                           | Memory and encoder archive; loading verifies the encoder config fingerprint                                                                     |
 | `save(path)`                                                        | Write the memory into a single file (see `path` on `SynapticaMemory`)                                                                           |
@@ -103,8 +104,23 @@ All arguments are keyword arguments.
 | `num_neurons`            | `8192`     | Nominal encoder width                                                               |
 | `code_dim`               | `4096`     | Nominal embedding dimension                                                         |
 | `pulse_seed`             | `20240315` | Deterministic sampling seed for vocabulary isotropy and hubness calibration         |
-| `vocab_cache_dir`        | `None`     | Disk cache directory for `VocabIndex` (defaults to `.vocab_cache/` next to `.syn8`) |
-| `seq_theta`              | `0.4`      | Cosine threshold of anchor scoring                                                  |
+| `vocab_cache_dir`           | `None`        | Disk cache directory for `VocabIndex` (defaults to `.vocab_cache/` next to `.syn8`) |
+| `subspan_routing`           | `True`        | Enable intra-slot `uint8` sub-span partitioning, per-head Rényi-$\alpha$ graph, and `k-WTA` relay |
+| `renyi_alpha`               | `3.0`         | Rényi order for sub-span attention aggregation                                      |
+| `sub_out_degree`            | `3`           | Outgoing edge cap per sub-span                                                      |
+| `sub_max_in_degree`         | `6`           | In-degree cap per sub-span                                                          |
+| `write_bridge_slots`        | `8`           | Causal tri-horizon cross-block bridge slots prepended per write block (`0` disables) |
+| `pinned_slots`              | `()`          | Persistent anchor slot IDs retained in write bridge prefixes                        |
+| `kwta_schedule`             | `(6, 4, 2)`   | Per-hop `k-WTA` winning slot caps on the primary recall branch                      |
+| `enable_kv_index`           | `False`       | Enable streaming multi-head `Q·K` prototype index and complementary recall          |
+| `kv_pre_rope`               | `True`        | Apply exact orthogonal inverse RoPE when capturing `Q/K`                            |
+| `kv_anchor_k`               | `6`           | Complementary anchor count selected from `KVPrototypeIndex`                         |
+| `kv_min_slot_gap`           | `16`          | Minimum slot distance between complementary `Q·K` anchors                           |
+| `kv_kwta_schedule`          | `(3, 2)`      | Per-hop `k-WTA` winning slot caps on the complementary `Q·K` branch                 |
+| `kv_max_protos_per_subspan` | `4`           | Maximum `K` prototype vectors extracted per sub-span                                |
+| `kv_reservoir_size`         | `32`          | Algorithm-R multi-token reference query reservoir capacity                          |
+| `kv_temperature`            | `0.08`        | Softmax temperature for multi-head prototype scoring                                |
+| `seq_theta`                 | `0.4`         | Cosine threshold of anchor scoring                                                  |
 | `seq_steps`              | `6`        | Pulse steps during recall                                                           |
 | `graph_pos_debias`       | `1.0`      | Positional debias coefficient, `0` disables it                                      |
 | `graph_out_degree`       | `3`        | Outgoing edges kept per attender                                                    |
@@ -133,11 +149,11 @@ All arguments are keyword arguments.
 | --------------------------- | ------- | --------------------------------------- |
 | `alpha`                     | `1.0`   | Scale of new edge weights               |
 | `max_weight`                | `2.0`   | Edge weight bound (same for both signs) |
-| `max_out_degree`            | `3`     | Outgoing edges kept per source node     |
-| `max_new_edges_per_segment` | `1`     | New-edge budget per segment             |
+| `max_out_degree`            | `6`     | Outgoing edges kept per source node     |
+| `max_new_edges_per_segment` | `2`     | Cross-prefix new-edge budget per segment |
 | `lr`                        | `10.0`  | Weight learning rate                    |
 | `decay`                     | `0.01`  | Weight decay                            |
-| `neg_gain`                  | `1.0`   | Negative edge gain                      |
+| `neg_gain`                  | `0.0`   | Negative edge gain                      |
 | `attn_q`                    | `0.25`  | Quantile cut of decode attention mass   |
 | `recall_fire_theta`         | `0.7`   | Recall threshold ratio                  |
 | `mem_beta`                  | `0.5`   | Membrane potential retention            |
@@ -159,9 +175,10 @@ We warmly welcome the open-source community to provide backends for other model 
 ./
 ├── session.py          # Synaptica, SynapticaConfig, result types
 ├── types.py            # Span and other shared types
-├── segmenter.py        # Block segmentation
+├── segmenter.py        # Block segmentation and intra-slot sub-span partitioning
 ├── ann/
-│   ├── attention_graph.py   # Segment attention graph and aggregation
+│   ├── attention_graph.py   # Segment/sub-span attention graph and Rényi aggregation
+│   ├── kv_index.py          # Streaming multi-head Q·K prototype index and lazy calibration
 │   ├── encoder.py           # Encoder and vocabulary index binding
 │   ├── vocab_index.py       # Isotropic vocabulary index and inverted posting pruning
 │   ├── seq_match.py         # Bilateral diagonal alignment and anchor deduplication

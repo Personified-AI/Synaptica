@@ -406,10 +406,25 @@ class QwenBackend:
         spans: Sequence[Tuple[int, int]],
         attn_cfg: Any,
         row_block: int = 512,
+        sub_spans: Optional[Sequence[Tuple[int, int]]] = None,
+        sub_owners: Optional[Sequence[int]] = None,
+        sub_bits: Optional[Sequence[int]] = None,
+        token_valid_mask: Optional[Sequence[bool]] = None,
+        kv_collector: Optional[Any] = None,
     ) -> Tuple[torch.Tensor, Any]:
         return capture_chunked(
-            self, input_ids, int(layer), spans, attn_cfg, int(row_block),
+            self,
+            input_ids,
+            int(layer),
+            spans,
+            attn_cfg,
+            int(row_block),
             attention_mask,
+            sub_spans=sub_spans,
+            sub_owners=sub_owners,
+            sub_bits=sub_bits,
+            token_valid_mask=token_valid_mask,
+            kv_collector=kv_collector,
         )
 
     def decode_attention_mass(

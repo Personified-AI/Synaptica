@@ -2,15 +2,16 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from inspect import signature
-from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
+from inspect import Parameter, signature
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 import torch
 
 from .ann.attention_graph import AttentionGraph, AttentionGraphConfig
 from .ann.encoder import SynapticaEncoder
 from .ann.gen_attn_reward import GenAttnReward, GenAttnRewardConfig
-from .ann.llm.capture import capture_hidden_only
+from .ann.kv_index import KVLayerCollector, KVPrototypeConfig
+from .ann.llm.capture import capture_hidden_only, capture_query_q
 from .ann.seq_match import SeqMatcher, token_effective_len
 from .snn.memory import SynapticaMemory, WriteStats
 from .types import Span
@@ -76,6 +77,36 @@ class SynapticaConfig:
 
     vocab_cache_dir: Optional[str] = None
 
+    subspan_routing: bool = True
+
+    renyi_alpha: float = 3.0
+
+    sub_out_degree: int = 3
+
+    sub_max_in_degree: int = 6
+
+    write_bridge_slots: int = 8
+
+    pinned_slots: Tuple[int, ...] = ()
+
+    kwta_schedule: Tuple[int, ...] = (6, 4, 2)
+
+    enable_kv_index: bool = False
+
+    kv_pre_rope: bool = True
+
+    kv_anchor_k: int = 6
+
+    kv_min_slot_gap: int = 16
+
+    kv_kwta_schedule: Tuple[int, ...] = (3, 2)
+
+    kv_max_protos_per_subspan: int = 4
+
+    kv_reservoir_size: int = 32
+
+    kv_temperature: float = 0.08
+
     def __post_init__(self) -> None:
         if bool(self.unbiased):
             self.graph_pos_debias = 0.0
@@ -96,6 +127,13 @@ class SynapticaConfig:
             raise ValueError(f"graph_mutual_boost 不能为负，收到 {self.graph_mutual_boost}")
         if int(self.recall_neighbor_radius) < 0:
             raise ValueError(f"recall_neighbor_radius 不能为负，收到 {self.recall_neighbor_radius}")
+        if float(self.renyi_alpha) <= 0.0:
+            raise ValueError(f"renyi_alpha 必须为正，收到 {self.renyi_alpha}")
+        if int(self.write_bridge_slots) < 0:
+            raise ValueError(f"write_bridge_slots 不能为负，收到 {self.write_bridge_slots}")
+        self.pinned_slots = tuple(int(x) for x in (self.pinned_slots or ()))
+        self.kwta_schedule = tuple(int(x) for x in (self.kwta_schedule or ()))
+        self.kv_kwta_schedule = tuple(int(x) for x in (self.kv_kwta_schedule or ()))
 
 @dataclass
 class BlockResult:
@@ -241,6 +279,17 @@ class Synaptica:
 
         self.absolute_threshold = True
         self._encoded_span_map: OrderedDict[Tuple[int, int], List[int]] = OrderedDict()
+        if bool(self.cfg.enable_kv_index):
+            self.memory.ensure_kv_index(self._kv_cfg())
+
+    def _kv_cfg(self) -> KVPrototypeConfig:
+        return KVPrototypeConfig(
+            max_protos_per_subspan=int(self.cfg.kv_max_protos_per_subspan),
+            reservoir_size=int(self.cfg.kv_reservoir_size),
+            temperature=float(self.cfg.kv_temperature),
+            pre_rope=bool(self.cfg.kv_pre_rope),
+            seed=int(self.cfg.pulse_seed),
+        )
 
     @property
     def _device(self) -> torch.device:
@@ -277,23 +326,48 @@ class Synaptica:
         self.memory.bind_vocab_index(v_idx, segment_tokens=int(self.encoder.segment_tokens))
         self.memory.bind_encoder(None, self.encoder.segment_shape())
         self.memory.check_encoder(self.encoder.config_fingerprint())
+        if bool(self.cfg.enable_kv_index):
+            self.memory.ensure_kv_index(self._kv_cfg())
         return self
 
     def _install_token_len_fn(self) -> None:
-        tk = getattr(self.backend, "tokenizer", None)
-        if tk is None or self.memory is None:
+        if self.memory is None:
             return
-        _cache: Dict[int, int] = {}
-        def _fn(ids):
-            out = []
-            for i in ids:
-                v = _cache.get(i)
-                if v is None:
-                    v = token_effective_len(str(tk.decode([int(i)])))
-                    _cache[i] = v
-                out.append(v)
-            return out
-        self.memory.token_len_fn = _fn
+        tk = getattr(self.backend, "tokenizer", None)
+        dec = getattr(self.backend, "decode", None)
+        if tk is None and not callable(dec):
+            return
+        _piece_cache: Dict[int, str] = {}
+        _len_cache: Dict[int, int] = {}
+
+        def _piece(tid: int) -> str:
+            t = int(tid)
+            s = _piece_cache.get(t)
+            if s is None:
+                if tk is not None:
+                    try:
+                        s = str(tk.decode([t], skip_special_tokens=False))
+                    except TypeError:
+                        s = str(tk.decode([t]))
+                else:
+                    s = str(dec([t]))
+                _piece_cache[t] = s
+            return s
+
+        if tk is not None:
+            def _fn(ids):
+                out = []
+                for i in ids:
+                    t = int(i)
+                    v = _len_cache.get(t)
+                    if v is None:
+                        v = token_effective_len(_piece(t))
+                        _len_cache[t] = v
+                    out.append(v)
+                return out
+
+            self.memory.token_len_fn = _fn
+        self.memory.decode_piece_fn = _piece
 
     def _decode_ids(self, ids: Sequence[int]) -> str:
         fn = getattr(self.backend, "decode", None)
@@ -345,11 +419,105 @@ class Synaptica:
         self._last_pattern_len = n_neu if spans else 0
         return pats
 
+    def _select_write_bridge_slots(
+        self,
+        blk_ids: Sequence[int],
+        prior_slots: Sequence[int],
+    ) -> Tuple[List[int], List[int]]:
+        if not prior_slots:
+            return [], []
+        prior_list = sorted(int(s) for s in prior_slots)
+        prior_set = set(prior_list)
+        pinned = [int(s) for s in self.cfg.pinned_slots if int(s) in prior_set]
+        pinned_set = set(pinned)
+
+        cap_total = max(0, int(self.cfg.write_bridge_slots))
+        if cap_total <= 0:
+            return sorted(pinned_set), []
+
+        rem_pool = [s for s in prior_list if s not in pinned_set]
+        n_tail = min(2, cap_total, len(rem_pool))
+        tail_slots = rem_pool[-n_tail:] if n_tail > 0 else []
+        hist_pool = rem_pool[:-n_tail] if n_tail > 0 else rem_pool
+        n_sem_budget = cap_total - len(tail_slots)
+        if n_sem_budget <= 0 or not hist_pool:
+            return sorted(pinned_set), tail_slots
+
+        lex = getattr(self.memory, "_lex_index", None)
+        vi = getattr(self.memory, "vocab_index", None)
+        if lex is None or vi is None:
+            step = max(1, len(hist_pool) // n_sem_budget)
+            fallback = [hist_pool[i] for i in range(0, len(hist_pool), step)][:n_sem_budget]
+            return sorted(pinned_set | set(fallback)), tail_slots
+
+        self.memory._ensure_indexed(hist_pool)
+        vm_blk = self.memory.token_valid_mask(blk_ids)
+        uniq_q = {int(blk_ids[i]) for i in range(len(blk_ids)) if bool(vm_blk[i])}
+        hist_set = set(hist_pool)
+        overlap_scores: Dict[int, float] = {}
+        v_size = int(vi.vocab_size)
+        gates = vi.gates
+        for tid in uniq_q:
+            if not (0 <= tid < v_size):
+                continue
+            g_val = float(gates[tid].item())
+            if g_val < 0.15:
+                continue
+            postings = lex.postings.get(tid)
+            if not postings:
+                continue
+            w_tok = g_val * g_val
+            for sl in postings:
+                sl_i = int(sl)
+                if sl_i in hist_set:
+                    overlap_scores[sl_i] = overlap_scores.get(sl_i, 0.0) + w_tok
+
+        if not overlap_scores:
+            return sorted(pinned_set), tail_slots
+
+        n_h = len(hist_pool)
+        c1 = n_h // 3
+        c2 = (2 * n_h) // 3
+        horizons = [hist_pool[c2:], hist_pool[c1:c2], hist_pool[:c1]]
+        base_q = n_sem_budget // 3
+        rem_q = n_sem_budget % 3
+        quotas = [base_q + (1 if i < rem_q else 0) for i in range(3)]
+
+        picked_sem: List[int] = list(pinned)
+        for h_slots, q_h in zip(horizons, quotas):
+            if q_h <= 0 or not h_slots:
+                continue
+            cands = [(s, overlap_scores.get(s, 0.0)) for s in h_slots if overlap_scores.get(s, 0.0) > 0.0]
+            cands.sort(key=lambda kv: (-kv[1], -kv[0]))
+            got = 0
+            for sl, _sc in cands:
+                if any(abs(sl - ps) <= 1 for ps in picked_sem) or any(abs(sl - ts) <= 1 for ts in tail_slots):
+                    continue
+                picked_sem.append(sl)
+                got += 1
+                if got >= q_h:
+                    break
+
+        if len(picked_sem) - len(pinned) < n_sem_budget:
+            need_more = n_sem_budget - (len(picked_sem) - len(pinned))
+            all_cands = sorted(overlap_scores.items(), key=lambda kv: (-kv[1], -kv[0]))
+            for sl, _sc in all_cands:
+                if need_more <= 0:
+                    break
+                if sl in picked_sem or any(abs(sl - ps) <= 1 for ps in picked_sem) or any(abs(sl - ts) <= 1 for ts in tail_slots):
+                    continue
+                picked_sem.append(sl)
+                need_more -= 1
+
+        return sorted(set(picked_sem)), tail_slots
+
     def _ref_recall_block(
         self,
         spots: Sequence[Dict[str, Any]],
         prior_slots: Sequence[int],
         slot_upper_bound: Optional[int] = None,
+        *,
+        kv_query_ids: Optional[Sequence[int]] = None,
     ) -> Tuple[List[int], int, List[Dict[str, Any]]]:
         if not prior_slots:
             return [], 0, []
@@ -362,6 +530,10 @@ class Synaptica:
         n_q = 0
 
         _prior_set = {int(x) for x in prior_slots}
+        use_sub_kwta = bool(self.cfg.subspan_routing)
+        eff_anchor_k = int(self.cfg.ref_anchor_k)
+        if bool(self.cfg.enable_kv_index) and self.memory.kv_index is not None and self.memory.kv_index.num_prototypes > 0:
+            eff_anchor_k = min(eff_anchor_k, 4)
 
         for sp in spots:
             _q_ids = sp.get("token_ids")
@@ -374,6 +546,9 @@ class Synaptica:
             _q_freq = sp.get("freq")
             if _q_freq is None and _q_ids is not None:
                 _q_freq = self.memory.token_lens(_q_ids)
+                if callable(getattr(self.memory, "token_mask_fn", None)):
+                    _vm = self.memory.token_valid_mask(_q_ids)
+                    _q_freq = _q_freq.masked_fill(~torch.from_numpy(_vm), 0.0)
             if _q_freq is not None:
                 _nv_sp = sp.get("n_valid")
                 _qf_chk = _q_freq if _nv_sp is None else _q_freq[: max(0, int(_nv_sp))]
@@ -398,13 +573,68 @@ class Synaptica:
                 slot_upper_bound=slot_upper_bound,
                 gate_keep=float(self.cfg.graph_gate_keep),
                 query_valid=sp.get("n_valid"),
-                ref_anchor_k=int(self.cfg.ref_anchor_k),
+                ref_anchor_k=eff_anchor_k,
+                subspan_kwta=use_sub_kwta,
+                kwta_schedule=self.cfg.kwta_schedule,
             )
             details.append(res)
             for slot, sc in (res.get("scores") or {}).items():
                 scored[int(slot)] = max(scored.get(int(slot), float("-inf")), float(sc))
             for slot in res.get("recalled") or []:
                 scored.setdefault(int(slot), 0.0)
+
+        kv_idx = self.memory.kv_index
+        if (
+            bool(self.cfg.enable_kv_index)
+            and kv_idx is not None
+            and kv_idx.num_prototypes > 0
+            and kv_query_ids
+        ):
+            q_seq = [int(x) for x in kv_query_ids[-256:]]
+            q_vm = self.memory.token_valid_mask(q_seq).tolist()
+            if any(q_vm):
+                q_tensor = capture_query_q(
+                    self.backend,
+                    torch.tensor([q_seq], dtype=torch.long),
+                    int(self.layer),
+                    pre_rope=bool(self.cfg.kv_pre_rope),
+                    token_valid_mask=q_vm,
+                    row_block=int(self.cfg.attn_block),
+                )
+                if q_tensor is not None and q_tensor.numel() > 0:
+                    kv_out = kv_idx.score_query(
+                        q_tensor,
+                        allowed_slots=_prior_set,
+                        slot_upper_bound=slot_upper_bound,
+                        top_k=int(self.cfg.kv_anchor_k),
+                        min_slot_gap=int(self.cfg.kv_min_slot_gap),
+                        device=self._device,
+                    )
+                    kv_ancs = kv_out.get("anchors") or []
+                    if kv_ancs:
+                        kv_seeds = [int(a[0]) for a in kv_ancs]
+                        kv_masks = {int(a[0]): int(a[1]) for a in kv_ancs}
+                        kv_scores = {int(a[0]): float(a[2]) for a in kv_ancs}
+                        kv_caps = list(self.cfg.kv_kwta_schedule) if eff_steps > 0 else []
+                        kv_rec, kv_all_sc, _, kv_edges = self.memory.recall_subspan_kwta(
+                            seed_slots=kv_seeds,
+                            seed_masks=kv_masks,
+                            seed_scores=kv_scores,
+                            hop_caps=kv_caps,
+                            slot_upper_bound=slot_upper_bound,
+                            allowed_slots=_prior_set,
+                            exclude_fired=set(scored.keys()) - set(kv_seeds),
+                        )
+                        for sl in kv_rec:
+                            sc_v = float(kv_all_sc.get(sl, 0.0))
+                            scored[int(sl)] = max(scored.get(int(sl), float("-inf")), sc_v)
+                        details.append({
+                            "anchors": [(int(a[0]), float(a[2])) for a in kv_ancs],
+                            "used_carriers": list(kv_rec),
+                            "recalled": list(kv_rec),
+                            "scores": kv_all_sc,
+                            "audit": {"traversed_edges": kv_edges, "source": "kv_index"},
+                        })
 
         nb_rad = int(getattr(self.cfg, "recall_neighbor_radius", 0))
         if nb_rad > 0 and scored:
@@ -577,12 +807,21 @@ class Synaptica:
 
     @torch.no_grad()
     def _forward(
-        self, ids: Sequence[int], spans: Sequence[Span], *, capture_attention: bool
+        self,
+        ids: Sequence[int],
+        spans: Sequence[Span],
+        *,
+        capture_attention: bool,
+        slot_index: Optional[Sequence[int]] = None,
+        n_prefix_slots: int = 0,
+        n_sem_prefix_slots: int = 0,
+        collect_kv_new_slots: bool = False,
     ) -> Tuple[torch.Tensor, Optional[AttentionGraph]]:
         self.forward_count += 1
         if type(self).forward_hook is not None:
             type(self).forward_hook()
-        ids_t = torch.tensor(list(ids), dtype=torch.long)
+        ids_list = [int(x) for x in ids]
+        ids_t = torch.tensor(ids_list, dtype=torch.long)
 
         if not capture_attention:
             h = capture_hidden_only(self.backend, ids_t, int(self.layer))
@@ -590,10 +829,15 @@ class Synaptica:
 
         capture = self.backend.truncated_hidden_attn
         try:
-            supports_legacy_capture = "chunked" in signature(capture).parameters
+            sig_params = signature(capture).parameters
+            supports_legacy_capture = "chunked" in sig_params
+            accepts_var_kw = any(p.kind == Parameter.VAR_KEYWORD for p in sig_params.values())
+            accepts_subspan_kw = ("sub_spans" in sig_params) or accepts_var_kw
         except (TypeError, ValueError):
             supports_legacy_capture = False
+            accepts_subspan_kw = False
 
+        use_sub = bool(self.cfg.subspan_routing) and accepts_subspan_kw
         _k = int(self.cfg.graph_out_degree)
         cfg = AttentionGraphConfig(
             max_in_degree=int(self.cfg.graph_max_in_degree),
@@ -602,10 +846,83 @@ class Synaptica:
             causal=bool(self.cfg.graph_causal),
             sym_debias=bool(self.cfg.graph_sym_debias),
             mutual_boost=float(self.cfg.graph_mutual_boost),
+            subspan_routing=use_sub,
+            renyi_alpha=float(self.cfg.renyi_alpha),
+            sub_out_degree=int(self.cfg.sub_out_degree),
+            sub_max_in_degree=int(self.cfg.sub_max_in_degree),
+            n_prefix_slots=int(n_prefix_slots),
+            n_sem_prefix_slots=int(n_sem_prefix_slots),
         )
-        capture_options = {"row_block": int(self.cfg.attn_block)}
+
+        sub_spans: Optional[List[Span]] = None
+        sub_owners: Optional[List[int]] = None
+        sub_bits: Optional[List[int]] = None
+        sub_gslots: Optional[List[int]] = None
+        keep_new_sub: Optional[List[bool]] = None
+        tok_vm: Optional[List[bool]] = None
+        kv_collector: Optional[KVLayerCollector] = None
+
+        if use_sub or (collect_kv_new_slots and bool(self.cfg.enable_kv_index)):
+            sub_spans = []
+            sub_owners = []
+            sub_bits = []
+            sub_gslots = []
+            keep_new_sub = []
+            tok_vm = [False] * len(ids_list)
+            for loc_i, (a, b) in enumerate(spans):
+                a_i, b_i = int(a), int(b)
+                seg_slice = ids_list[a_i:b_i]
+                seg_vm = self.memory.token_valid_mask(seg_slice)
+                for j, v_b in enumerate(seg_vm.tolist()):
+                    tok_vm[a_i + j] = bool(v_b)
+                g_sl = int(slot_index[loc_i]) if slot_index is not None and loc_i < len(slot_index) else loc_i
+                if slot_index is not None and loc_i < len(slot_index) and self.memory.has_slot(g_sl) and len(seg_slice) == len(self.memory.segment_token_ids(g_sl) or ()):
+                    loc_subs = self.memory.slot_subspans(g_sl)
+                else:
+                    from .segmenter import partition_slot_subspans
+                    loc_subs = partition_slot_subspans(
+                        seg_slice,
+                        valid_mask=seg_vm,
+                        decode_piece=getattr(self.memory, "decode_piece_fn", None),
+                        pad_token_id=self.memory.pad_token_id,
+                    )
+                if not loc_subs:
+                    loc_subs = [(0, b_i - a_i)]
+                for bit_idx, (sa, sb) in enumerate(loc_subs):
+                    sub_spans.append((a_i + int(sa), a_i + int(sb)))
+                    sub_owners.append(loc_i)
+                    sub_bits.append(bit_idx)
+                    sub_gslots.append(g_sl)
+                    keep_new_sub.append(loc_i >= int(n_prefix_slots))
+
+            if collect_kv_new_slots and bool(self.cfg.enable_kv_index) and accepts_subspan_kw:
+                kv_collector = KVLayerCollector(
+                    pre_rope=bool(self.cfg.kv_pre_rope),
+                    mode="subspans",
+                    sub_spans=sub_spans,
+                    sub_global_slots=sub_gslots,
+                    sub_bits=sub_bits,
+                    keep_sub_mask=keep_new_sub,
+                    token_valid_mask=tok_vm,
+                    max_protos_per_subspan=int(self.cfg.kv_max_protos_per_subspan),
+                )
+
+        capture_options: Dict[str, Any] = {"row_block": int(self.cfg.attn_block)}
+        if use_sub:
+            capture_options.update({
+                "sub_spans": sub_spans,
+                "sub_owners": sub_owners,
+                "sub_bits": sub_bits,
+                "token_valid_mask": tok_vm,
+                "kv_collector": kv_collector,
+            })
+        elif kv_collector is not None and accepts_subspan_kw:
+            capture_options["kv_collector"] = kv_collector
+
         if (
             supports_legacy_capture
+            and not bool(self.cfg.subspan_routing)
+            and kv_collector is None
             and bool(self.cfg.graph_causal)
             and not bool(self.cfg.graph_sym_debias)
             and float(self.cfg.graph_mutual_boost) == 0.0
@@ -646,6 +963,9 @@ class Synaptica:
         if not isinstance(out, (tuple, list)) or len(out) < 2:
             raise RuntimeError(f"truncated_hidden_attn 应返回 (隐状态, 段级图)，收到 {type(out).__name__}")
         h, graph = out[0], out[1]
+        if kv_collector is not None and kv_collector.extracted_subspans:
+            kv_idx = self.memory.ensure_kv_index(self._kv_cfg())
+            kv_idx.ingest_extracted(kv_collector.extracted_subspans)
         return h, graph
 
     @torch.no_grad()
@@ -923,6 +1243,7 @@ class Synaptica:
 
         _stored = [int(x) for x in self.memory.stored_slots()]
         _slot_floor = (max(_stored) + 1) if _stored else 0
+        q_clean = [int(x) for x in question] if question is not None else None
         for k, blk in enumerate(blocks):
 
             is_qa_block = (mode == "qa") and (k == len(blocks) - 1)
@@ -930,8 +1251,8 @@ class Synaptica:
                 k,
                 blk,
                 is_qa_block=is_qa_block,
-
                 recall_slot_floor=int(_slot_floor),
+                question=q_clean if is_qa_block else None,
             )
             out.append(r)
             if is_qa_block:
@@ -986,6 +1307,7 @@ class Synaptica:
         *,
         is_qa_block: bool = False,
         recall_slot_floor: int = 0,
+        question: Optional[Sequence[int]] = None,
     ) -> Tuple[BlockResult, Dict[str, Any]]:
         r = BlockResult(index=int(index), n_tokens=len(blk))
         blk = list(blk)
@@ -996,12 +1318,16 @@ class Synaptica:
         prior_slots = self.memory.stored_slots()
 
         _floor_eff = int(recall_slot_floor)
-        if int(_floor_eff) > 0:
+        if is_qa_block and int(_floor_eff) > 0:
             prior_slots = [int(s) for s in prior_slots if int(s) < int(_floor_eff)]
 
         recalled: List[int] = []
         n_q = 0
         details: List[Dict[str, Any]] = []
+        _edges_w: List[Any] = []
+        _carriers: List[int] = []
+        n_sem_pre = 0
+
         if is_qa_block:
             _pid = getattr(self.backend, "pad_token_id", None)
             _pid = int(_pid) if _pid is not None else None
@@ -1019,38 +1345,63 @@ class Synaptica:
                     "token_ids": _seg_ids,
                 })
 
+            if question:
+                kv_q_ids = [int(x) for x in question if _pid is None or int(x) != _pid]
+            else:
+                kv_q_ids = [int(x) for x in blk if _pid is None or int(x) != _pid]
+
             recalled, n_q, details = self._ref_recall_block(
-                spots, prior_slots,
+                spots,
+                prior_slots,
                 slot_upper_bound=(int(_floor_eff) if int(_floor_eff) > 0 else None),
+                kv_query_ids=kv_q_ids,
             )
-        r.recalled = list(recalled)
-        r.n_recall_queries = int(n_q)
+            r.recalled = list(recalled)
+            r.n_recall_queries = int(n_q)
 
-        _edges_w = [e for d in details
-                    for e in (((d or {}).get("audit") or {}).get("traversed_edges") or [])]
-        pre = self._assemble_prefix(recalled, edges=_edges_w)
-        r.prefix_tokens = len(pre["ids"])
-        r.prefix_dropped = int(pre["dropped"])
+            _edges_w = [e for d in details
+                        for e in (((d or {}).get("audit") or {}).get("traversed_edges") or [])]
+            pre = self._assemble_prefix(recalled, edges=_edges_w)
+            r.prefix_tokens = len(pre["ids"])
+            r.prefix_dropped = int(pre["dropped"])
+            _carriers = sorted(
+                {int(c) for res in details for c in (res.get("used_carriers") or [])}
+            )
+            prefix_ids_raw = list(pre["ids"])
+            prefix_spans = list(pre["spans"])
+            prefix_slots = [int(s) for s in pre["used"]]
+        else:
+            sem_br, tail_br = self._select_write_bridge_slots(blk, prior_slots)
+            prefix_ids_raw = []
+            prefix_spans = []
+            prefix_slots = []
+            for s in sem_br:
+                pay = self.memory.segment_token_ids(s)
+                if not pay:
+                    continue
+                a0 = len(prefix_ids_raw)
+                prefix_ids_raw.extend(int(x) for x in pay)
+                prefix_spans.append((a0, len(prefix_ids_raw)))
+                prefix_slots.append(int(s))
+            n_sem_pre = len(prefix_slots)
+            for s in tail_br:
+                pay = self.memory.segment_token_ids(s)
+                if not pay:
+                    continue
+                a0 = len(prefix_ids_raw)
+                prefix_ids_raw.extend(int(x) for x in pay)
+                prefix_spans.append((a0, len(prefix_ids_raw)))
+                prefix_slots.append(int(s))
+            r.recalled = list(prefix_slots)
+            r.n_recall_queries = 0
+            r.prefix_tokens = len(prefix_ids_raw)
+            r.prefix_dropped = 0
 
-        _carriers = sorted(
-            {int(c) for res in details for c in (res.get("used_carriers") or [])}
-        )
-        p = len(pre["ids"])
-
-        ids2 = list(pre["ids"]) + blk
-
-        prefix_spans = list(pre["spans"])
-        prefix_slots = [int(s) for s in pre["used"]]
+        p = len(prefix_ids_raw)
+        ids2 = prefix_ids_raw + blk
         _pre_spans = [(int(a), int(b)) for (a, b) in prefix_spans]
         _blk_spans = [(int(a) + p, int(b) + p) for (a, b) in spans]
         spans_eff = _pre_spans + _blk_spans
-
-        graph: Optional[AttentionGraph] = None
-        if not (is_qa_block and bool(self.cfg.skip_qa_forward)):
-            _h, graph = self._forward(
-                ids2, spans_eff, capture_attention=bool(not is_qa_block),
-            )
-            r.forward_count = 1
 
         self.memory.ensure_slots(int(self.memory.num_slots) + len(spans))
         new_slots: List[int] = [
@@ -1068,11 +1419,23 @@ class Synaptica:
             for s in new_slots
         ]
         r.slots = [int(s.index) for s in r.write_stats]
-
         slot_index = list(prefix_slots) + list(r.slots)
 
+        graph: Optional[AttentionGraph] = None
+        if not (is_qa_block and bool(self.cfg.skip_qa_forward)):
+            _h, graph = self._forward(
+                ids2,
+                spans_eff,
+                capture_attention=bool(not is_qa_block),
+                slot_index=slot_index,
+                n_prefix_slots=len(prefix_spans),
+                n_sem_prefix_slots=n_sem_pre,
+                collect_kv_new_slots=bool(not is_qa_block),
+            )
+            r.forward_count = 1
+
         n_new = n_cross = n_neg = 0
-        if not is_qa_block:
+        if not is_qa_block and graph is not None:
             n_new, n_cross, n_neg = self._init_edges(
                 graph, spans_eff, slot_index, prefix_len=len(prefix_spans)
             )
@@ -1191,6 +1554,9 @@ class Synaptica:
             "edges": int(self.memory.num_laterals_edges),
             "mean_degree": float(self.memory.mean_laterals_slots),
             "absolute_threshold": bool(self.absolute_threshold),
+            "kv_prototypes": (
+                0 if self.memory.kv_index is None else int(self.memory.kv_index.num_prototypes)
+            ),
         }
         if result is not None:
             out.update(
