@@ -73,11 +73,12 @@ bot.save()
 1. **Micro-neuron grid & prefill receptor archive**: incoming token streams are segmented into `segment_tokens` (default `64`) storage slots with 64-bit content deduplication and subdivided into `micro_tokens` (default `16`) micro-neurons. Each write block prepends `tail_continuity_slots` trailing context slots and runs a single prefill pass truncated at `max(active_layers)` to extract per-layer `K`, `Q_fwd`, and optional reverse `Q_rev` prototypes (unrotated via exact orthogonal inverse RoPE and quantized around the initial mean $\mu_0$ as `int8` residuals $\mu_0 + \frac{r_{\text{i8}}}{127}\alpha_{\text{f16}}$), while maintaining an Algorithm-R reservoir of `reservoir_size` (default `32`) semantic reference spans.
 2. **Extreme-value tail calibration & multi-layer synaptic consolidation**: parameterized over arbitrary attention geometries `(H_kv, G_fwd, G_rev, D)`, each receptor computes trimmed-reference excess ratios in both raw and doubly-centered spherical spaces, pools heads via Rényi-α, and fits an anchor-continuous Weibull negative log-survival (NLS) over the sub-linear tail window $M_{\text{tail}} = \min(M, \max(32, \mathrm{round}(K_{\text{ref}}\sqrt{2M})))$:
 
-   $$
+   ```math
    \mathrm{NLS}(x) = -\ln\frac{\pi_{\text{tail}}}{2} + \frac{\ln K_{\text{ref}}}{3}\left(\frac{[x - q_0]_+}{q_1 - q_0}\right)^\gamma
-   $$
+   ```
 
    Dual geometries and multiple receptor layers are combined through Šidák effective multiplicity and Rényi envelopes; micro-neuron pairs exceeding $\theta_0$ form symmetric synaptic conductances $g_{\text{syn}}$. Incremental writes wire new micro-neurons online via `extend_online` from cached consolidation statistics and trigger full re-consolidation once growth reaches `consolidate_growth_ratio`.
+
 3. **Pure-prefill query transduction**: the user query and reference reservoir spans are framed uniformly through `chat_frame_ids`; a single truncated prefill pass captures the user semantic span `(Q_fwd_user, K_user)` and turn-handoff suffix `Q_fwd_handoff`, calibrating multi-channel raw and doubly-centered spherical Weibull NLS across `sensory_layers` into per-neuron sensory drives $b_i$.
 4. **Continuous-time conductance spiking & prefix assembly**: micro-neuron membrane potentials evolve under shunting conductance dynamics with analytically derived leak $g_L = \theta_0 + \ln 2$, excitatory reversal potential $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$, and steady-state drive $D_i = b_i + \frac{E_{\text{exc}} g_{\text{den}, i}}{g_L + g_{\text{den}, i}}$. Under homeostatic threshold $\theta(n) = \theta_0 + \kappa n$, exact threshold-crossing intervals $\Delta t = \ln\frac{D_i - V_i}{D_i - \theta(n)}$ advance multi-hop spike cascades across synaptic conductances, ordering recalled slots into a causal recruitment tree with contiguous slot merging.
 
@@ -96,48 +97,48 @@ All arguments are keyword arguments.
 - `cfg`: `SynapticaConfig`, session and layer configuration.
 - `seed`: `int`, deterministic seed for the Algorithm-R reference reservoir.
 
-| Method | Description |
-| --- | --- |
-| `write(ids)` | Captures truncated prefill receptors across blocks and updates the micro-neuron synaptic graph; returns `RunResult` |
-| `consolidate()` | Runs full chunked synaptic consolidation across all micro-neurons and refreshes online extension caches |
-| `recall(query_ids, *, system=None, slot_upper_bound=None)` | Runs prefill query transduction and continuous-time conductance spike integration; returns `RecallResult` |
-| `ask(ids, *, question=None, question_span=None, system=None, persist_turn=False)` | Recalls associated memory slots, assembles the prompt, and generates the answer; returns `AskResult` |
-| `run(ids, *, mode="write", question=None, question_span=None, system=None, persist_turn=False)` | Unified entry point for `mode="write"` or `mode="qa"` |
-| `stats(result=None)` | Returns slot, micro-neuron, prototype, edge, and mean-degree statistics |
-| `state_dict()` / `load_state_dict(state)` | In-memory serialization and restoration |
-| `save(path=None)` | Commits dirty segments, micro-neuron edges, and receptor archive to a single `.syn8` file |
-| `compact(path=None)` | Atomically rewrites an append-only `.syn8` file into a single-commit archive and reports byte savings |
-| `ram_bytes()` / `close()` | Estimates resident CPU RAM usage and closes `.syn8` `mmap` / file handles |
+| Method                                                                                          | Description                                                                                                         |
+| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `write(ids)`                                                                                    | Captures truncated prefill receptors across blocks and updates the micro-neuron synaptic graph; returns `RunResult` |
+| `consolidate()`                                                                                 | Runs full chunked synaptic consolidation across all micro-neurons and refreshes online extension caches             |
+| `recall(query_ids, *, system=None, slot_upper_bound=None)`                                      | Runs prefill query transduction and continuous-time conductance spike integration; returns `RecallResult`           |
+| `ask(ids, *, question=None, question_span=None, system=None, persist_turn=False)`               | Recalls associated memory slots, assembles the prompt, and generates the answer; returns `AskResult`                |
+| `run(ids, *, mode="write", question=None, question_span=None, system=None, persist_turn=False)` | Unified entry point for `mode="write"` or `mode="qa"`                                                               |
+| `stats(result=None)`                                                                            | Returns slot, micro-neuron, prototype, edge, and mean-degree statistics                                             |
+| `state_dict()` / `load_state_dict(state)`                                                       | In-memory serialization and restoration                                                                             |
+| `save(path=None)`                                                                               | Commits dirty segments, micro-neuron edges, and receptor archive to a single `.syn8` file                           |
+| `compact(path=None)`                                                                            | Atomically rewrites an append-only `.syn8` file into a single-commit archive and reports byte savings               |
+| `ram_bytes()` / `close()`                                                                       | Estimates resident CPU RAM usage and closes `.syn8` `mmap` / file handles                                           |
 
 ### `SNNConfig`
 
-| Field | Default | Description |
-| --- | --- | --- |
-| `k_ref` | `36.0` | Reference candidate cardinality governing sub-linear tail window size and Weibull quantile ratio $\rho = K_{\text{ref}}^{-1/3}$ |
-| `theta_0` | `1.66` | Base firing threshold (in nats); analytically defines $g_L = \theta_0 + \ln 2$ and $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$ |
-| `kappa` | `0.025` | Homeostatic population threshold slope $\theta(n) = \theta_0 + \kappa n$ |
-| `alpha` | `1.60` | Rényi envelope order across heads, channels, and receptor layers |
+| Field     | Default | Description                                                                                                                          |
+| --------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `k_ref`   | `36.0`  | Reference candidate cardinality governing sub-linear tail window size and Weibull quantile ratio $\rho = K_{\text{ref}}^{-1/3}$      |
+| `theta_0` | `1.66`  | Base firing threshold (in nats); analytically defines $g_L = \theta_0 + \ln 2$ and $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$ |
+| `kappa`   | `0.025` | Homeostatic population threshold slope $\theta(n) = \theta_0 + \kappa n$                                                             |
+| `alpha`   | `1.60`  | Rényi envelope order across heads, channels, and receptor layers                                                                     |
 
 ### `SynapticaConfig`
 
-| Field | Default | Description |
-| --- | --- | --- |
-| `synapse_layers` | `(19,)` | Decoder layer indices for synaptic consolidation (single integer or tuple, e.g. `(27, 47)`) |
-| `sensory_layers` | `None` | Decoder layer indices for query transduction (`None` reuses `synapse_layers`) |
-| `snn` | `SNNConfig()` | Four-parameter spiking dynamics and extreme-value calibration configuration |
-| `block_tokens` | `16384` | Maximum token count per write prefill pass |
-| `segment_tokens` | `64` | Token length of each storage slot (must be a multiple of `micro_tokens`) |
-| `micro_tokens` | `16` | Token span of each micro-neuron |
-| `protos_per_micro` | `4` | Maximum uniformly strided attention prototypes extracted per micro-neuron |
-| `reservoir_size` | `32` | Algorithm-R reference query reservoir capacity |
-| `tail_continuity_slots` | `2` | Trailing context slots prepended across write block boundaries |
-| `consolidate_growth_ratio` | `1.25` | Micro-neuron growth ratio triggering automatic full re-consolidation |
-| `pre_rope` | `True` | Applies exact orthogonal inverse RoPE when capturing `Q` and `K` |
-| `handoff_frame` | `True` | Appends the backend chat-template turn-handoff suffix to capture `Q_fwd_handoff` |
-| `enable_thinking` | `False` | Thinking-template flag forwarded to `backend.chat_frame_ids` |
-| `recall_neighbor_radius` | `0` | Neighbor slot expansion radius around recalled slots |
-| `gen_max_new_tokens` | `512` | Maximum generated tokens during `ask()` |
-| `device` | `"cpu"` | Compute device for synaptic consolidation and query transduction (e.g. `"cuda:0"`) |
+| Field                      | Default       | Description                                                                                 |
+| -------------------------- | ------------- | ------------------------------------------------------------------------------------------- |
+| `synapse_layers`           | `(19,)`       | Decoder layer indices for synaptic consolidation (single integer or tuple, e.g. `(27, 47)`) |
+| `sensory_layers`           | `None`        | Decoder layer indices for query transduction (`None` reuses `synapse_layers`)               |
+| `snn`                      | `SNNConfig()` | Four-parameter spiking dynamics and extreme-value calibration configuration                 |
+| `block_tokens`             | `16384`       | Maximum token count per write prefill pass                                                  |
+| `segment_tokens`           | `64`          | Token length of each storage slot (must be a multiple of `micro_tokens`)                    |
+| `micro_tokens`             | `16`          | Token span of each micro-neuron                                                             |
+| `protos_per_micro`         | `4`           | Maximum uniformly strided attention prototypes extracted per micro-neuron                   |
+| `reservoir_size`           | `32`          | Algorithm-R reference query reservoir capacity                                              |
+| `tail_continuity_slots`    | `2`           | Trailing context slots prepended across write block boundaries                              |
+| `consolidate_growth_ratio` | `1.25`        | Micro-neuron growth ratio triggering automatic full re-consolidation                        |
+| `pre_rope`                 | `True`        | Applies exact orthogonal inverse RoPE when capturing `Q` and `K`                            |
+| `handoff_frame`            | `True`        | Appends the backend chat-template turn-handoff suffix to capture `Q_fwd_handoff`            |
+| `enable_thinking`          | `False`       | Thinking-template flag forwarded to `backend.chat_frame_ids`                                |
+| `recall_neighbor_radius`   | `0`           | Neighbor slot expansion radius around recalled slots                                        |
+| `gen_max_new_tokens`       | `512`         | Maximum generated tokens during `ask()`                                                     |
+| `device`                   | `"cpu"`       | Compute device for synaptic consolidation and query transduction (e.g. `"cuda:0"`)          |
 
 ### `SynapticaMemory(*, path=None, segment_tokens=64, micro_tokens=16, reservoir_size=32, seed=0, store=None)`
 
