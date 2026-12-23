@@ -78,6 +78,7 @@ bot.save()
    $$
 
    双几何与多层响应经 Šidák 有效重数校准及 Rényi 包络融合后，超出 $\theta_0$ 的微神经元对固化为对称突触电导 $g_{\text{syn}}$。流式小步追加时基于巩固统计量执行 `extend_online` 增量入图，规模达到 `consolidate_growth_ratio` 时自动执行全量巩固。
+
 3. **纯预填充查询转导**：查询词元与参考水塘统一套用后端 `chat_frame_ids` 聊天帧，单次截断预填充同时捕获用户语义跨度 `(Q_fwd_user, K_user)` 与轮次交接后缀 `Q_fwd_handoff`，在各 `sensory_layers` 完成双中心化球面与原尺度多通道 Weibull NLS 标定与跨层融合，输出每个微神经元的感觉驱动 $b_i$。
 4. **连续时间电导脉冲动力学与前缀组装**：微神经元膜电位由解析守恒参数驱动（漏电导 $g_L = \theta_0 + \ln 2$，兴奋反转电位 $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$，总稳态驱动 $D_i = b_i + \frac{E_{\text{exc}} g_{\text{den}, i}}{g_L + g_{\text{den}, i}}$），在稳态自适应阈值 $\theta(n) = \theta_0 + \kappa n$ 下按精确穿阈时间 $\Delta t = \ln\frac{D_i - V_i}{D_i - \theta(n)}$ 连续演化并沿突触电导触发多跳级联，最终按脉冲因果触发树与相邻槽连续合并规则拼装上下文前缀。
 
@@ -96,48 +97,48 @@ bot.save()
 - `cfg`：`SynapticaConfig`，会话与模型层配置。
 - `seed`：`int`，参考水塘采样种子。
 
-| 方法 | 说明 |
-| --- | --- |
-| `write(ids)` | 分块执行截断预填充受体采集并更新微神经元突触电导图，返回 `RunResult` |
-| `consolidate()` | 对当前全部微神经元执行分块全量突触巩固并刷新增量统计缓存 |
-| `recall(query_ids, *, system=None, slot_upper_bound=None)` | 执行纯预填充查询转导与连续时间电导脉冲求解，返回 `RecallResult` |
-| `ask(ids, *, question=None, question_span=None, system=None, persist_turn=False)` | 召回关联记忆槽组装提示词并调用后端生成，返回 `AskResult` |
-| `run(ids, *, mode="write", question=None, question_span=None, system=None, persist_turn=False)` | 统一入口，`mode` 取 `"write"` 或 `"qa"` |
-| `stats(result=None)` | 返回槽位数、微神经元数、原型数、突触边数与平均度统计字典 |
-| `state_dict()` / `load_state_dict(state)` | 内存态完整序列化与恢复 |
-| `save(path=None)` | 将新增段、微神经元突触边与受体归档提交至单文件 `.syn8` |
-| `compact(path=None)` | 将追加写 `.syn8` 原子重写为紧凑单提交文件，返回压缩前后字节数 |
-| `ram_bytes()` / `close()` | 估算常驻 CPU 内存字节数与释放 `.syn8` `mmap` / 文件句柄 |
+| 方法                                                                                            | 说明                                                                 |
+| ----------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `write(ids)`                                                                                    | 分块执行截断预填充受体采集并更新微神经元突触电导图，返回 `RunResult` |
+| `consolidate()`                                                                                 | 对当前全部微神经元执行分块全量突触巩固并刷新增量统计缓存             |
+| `recall(query_ids, *, system=None, slot_upper_bound=None)`                                      | 执行纯预填充查询转导与连续时间电导脉冲求解，返回 `RecallResult`      |
+| `ask(ids, *, question=None, question_span=None, system=None, persist_turn=False)`               | 召回关联记忆槽组装提示词并调用后端生成，返回 `AskResult`             |
+| `run(ids, *, mode="write", question=None, question_span=None, system=None, persist_turn=False)` | 统一入口，`mode` 取 `"write"` 或 `"qa"`                              |
+| `stats(result=None)`                                                                            | 返回槽位数、微神经元数、原型数、突触边数与平均度统计字典             |
+| `state_dict()` / `load_state_dict(state)`                                                       | 内存态完整序列化与恢复                                               |
+| `save(path=None)`                                                                               | 将新增段、微神经元突触边与受体归档提交至单文件 `.syn8`               |
+| `compact(path=None)`                                                                            | 将追加写 `.syn8` 原子重写为紧凑单提交文件，返回压缩前后字节数        |
+| `ram_bytes()` / `close()`                                                                       | 估算常驻 CPU 内存字节数与释放 `.syn8` `mmap` / 文件句柄              |
 
 ### `SNNConfig`
 
-| 字段 | 默认值 | 说明 |
-| --- | --- | --- |
-| `k_ref` | `36.0` | 参考候选基数，控制亚线性尾窗尺度与 Weibull 尾锚点比 $\rho = K_{\text{ref}}^{-1/3}$ |
-| `theta_0` | `1.66` | 基础发放阈值（单位：nats），解析导出 $g_L = \theta_0 + \ln 2$ 与 $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$ |
-| `kappa` | `0.025` | 全局群体发放稳态自适应斜率 $\theta(n) = \theta_0 + \kappa n$ |
-| `alpha` | `1.60` | 逐头、跨通道与跨层融合的 Rényi 包络阶数 |
+| 字段      | 默认值  | 说明                                                                                                               |
+| --------- | ------- | ------------------------------------------------------------------------------------------------------------------ |
+| `k_ref`   | `36.0`  | 参考候选基数，控制亚线性尾窗尺度与 Weibull 尾锚点比 $\rho = K_{\text{ref}}^{-1/3}$                                 |
+| `theta_0` | `1.66`  | 基础发放阈值（单位：nats），解析导出 $g_L = \theta_0 + \ln 2$ 与 $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$ |
+| `kappa`   | `0.025` | 全局群体发放稳态自适应斜率 $\theta(n) = \theta_0 + \kappa n$                                                       |
+| `alpha`   | `1.60`  | 逐头、跨通道与跨层融合的 Rényi 包络阶数                                                                            |
 
 ### `SynapticaConfig`
 
-| 字段 | 默认值 | 说明 |
-| --- | --- | --- |
-| `synapse_layers` | `(19,)` | 突触巩固使用的 decoder 层号（支持单层整数或层号元组，如 `(27, 47)`） |
-| `sensory_layers` | `None` | 查询转导使用的 decoder 层号（`None` 时复用 `synapse_layers`） |
-| `snn` | `SNNConfig()` | 四参数脉冲动力学与极值统计配置 |
-| `block_tokens` | `16384` | 单次写入前向的最大 token 数 |
-| `segment_tokens` | `64` | 每个存储槽的 token 长度（须为 `micro_tokens` 的整数倍） |
-| `micro_tokens` | `16` | 每个微神经元覆盖的 token 跨度 |
-| `protos_per_micro` | `4` | 每个微神经元均匀抽取的注意力原型向量上限 |
-| `reservoir_size` | `32` | Algorithm-R 参考查询水塘容量 |
-| `tail_continuity_slots` | `2` | 跨写块前置的尾部连续上下文槽数 |
-| `consolidate_growth_ratio` | `1.25` | 触发自动全量重巩固的微神经元规模增长比 |
-| `pre_rope` | `True` | 截获 `Q/K` 时对旋转位置编码施加正交逆变换 |
-| `handoff_frame` | `True` | 查询转导时拼接后端聊天帧后缀提取轮次交接探针 `Q_fwd_handoff` |
-| `enable_thinking` | `False` | 构造聊天帧时传给后端 `chat_frame_ids` 的思维链开关 |
-| `recall_neighbor_radius` | `0` | 召回槽邻接展开半径 |
-| `gen_max_new_tokens` | `512` | `ask()` 生成阶段的最大新增 token 数 |
-| `device` | `"cpu"` | 突触巩固与查询转导张量计算设备（如 `"cuda:0"`） |
+| 字段                       | 默认值        | 说明                                                                 |
+| -------------------------- | ------------- | -------------------------------------------------------------------- |
+| `synapse_layers`           | `(19,)`       | 突触巩固使用的 decoder 层号（支持单层整数或层号元组，如 `(27, 47)`） |
+| `sensory_layers`           | `None`        | 查询转导使用的 decoder 层号（`None` 时复用 `synapse_layers`）        |
+| `snn`                      | `SNNConfig()` | 四参数脉冲动力学与极值统计配置                                       |
+| `block_tokens`             | `16384`       | 单次写入前向的最大 token 数                                          |
+| `segment_tokens`           | `64`          | 每个存储槽的 token 长度（须为 `micro_tokens` 的整数倍）              |
+| `micro_tokens`             | `16`          | 每个微神经元覆盖的 token 跨度                                        |
+| `protos_per_micro`         | `4`           | 每个微神经元均匀抽取的注意力原型向量上限                             |
+| `reservoir_size`           | `32`          | Algorithm-R 参考查询水塘容量                                         |
+| `tail_continuity_slots`    | `2`           | 跨写块前置的尾部连续上下文槽数                                       |
+| `consolidate_growth_ratio` | `1.25`        | 触发自动全量重巩固的微神经元规模增长比                               |
+| `pre_rope`                 | `True`        | 截获 `Q/K` 时对旋转位置编码施加正交逆变换                            |
+| `handoff_frame`            | `True`        | 查询转导时拼接后端聊天帧后缀提取轮次交接探针 `Q_fwd_handoff`         |
+| `enable_thinking`          | `False`       | 构造聊天帧时传给后端 `chat_frame_ids` 的思维链开关                   |
+| `recall_neighbor_radius`   | `0`           | 召回槽邻接展开半径                                                   |
+| `gen_max_new_tokens`       | `512`         | `ask()` 生成阶段的最大新增 token 数                                  |
+| `device`                   | `"cpu"`       | 突触巩固与查询转导张量计算设备（如 `"cuda:0"`）                      |
 
 ### `SynapticaMemory(*, path=None, segment_tokens=64, micro_tokens=16, reservoir_size=32, seed=0, store=None)`
 
