@@ -15,6 +15,18 @@
 > 在生产中，你可能（几乎一定）需要对其进行工程上的修改和优化，添加辅助匹配权重或扩散召回等机制。
 > 使其最终适配你的需要，并让它工作的更好！
 
+$$
+\frac{\mathrm{d}V_i}{\mathrm{d}t} = b_i + \frac{E_{\mathrm{exc}} g_{\mathrm{den},i}(t)}{g_L + g_{\mathrm{den},i}(t)} - V_i, \qquad g_{\mathrm{den},i}(t) = \sum_{j \in \mathcal{S}(t)} g_{\mathrm{syn}}(j, i)
+$$
+
+$$
+g_L = \theta_0 + \ln 2, \qquad E_{\mathrm{exc}} = \frac{1}{2}(3\theta_0 + \ln 2), \qquad \theta(n) = \theta_0 + \kappa n
+$$
+
+$$
+\mathrm{NLS}(x) = -\ln\frac{\pi_{\mathrm{tail}}}{2} + \frac{\ln K_{\mathrm{ref}}}{3}\left(\frac{[x - q_0]_+}{q_1 - q_0}\right)^\gamma
+$$
+
 ## 快速上手
 
 依赖 PyTorch 2.x、`transformers>=4.56`（Qwen3.5 需要 5.x），以及一个 Hugging Face 语言模型。将本目录（如克隆为 `Synaptica/` 或在仓库内作为 `package/`）的**父目录**加入 `PYTHONPATH` 后按包名导入：
@@ -59,8 +71,12 @@ bot.save()
 ![Synaptica 工作流程](assets/workflow-zh.png)
 
 1. **微神经元网格与预填充受体归档**：输入词元流切分为 `segment_tokens`（默认 `64`）存储槽并做 64-bit 内容去重，槽内按 `micro_tokens`（默认 `16`）划分为微神经元。每个写块附带 `tail_continuity_slots` 个尾部连续上下文槽，在单次截断至 `max(active_layers)` 的预填充前向中抽取各层 `K`、`Q_fwd` 及可选反向 `Q_rev` 原型（经 `pre-RoPE` 正交逆旋转还原，按首块均值 $\mu_0$ 做 `int8` 残差量化 $\mu_0 + \frac{r_{\text{i8}}}{127}\alpha_{\text{f16}}$），同时以 Algorithm-R 水塘采样维护 `reservoir_size`（默认 `32`）条参考语义片段。
-2. **极值尾标定与多层突触巩固**：受体算子对注意力几何 `(H_kv, G_fwd, G_rev, D)` 参数化，并行计算原尺度与双中心化球面注意力的截尾参考比，经 Rényi-$\alpha$ 逐头汇聚后在亚线性尾窗 $M_{\text{tail}} = \min(M, \max(32, \operatorname{round}(K_{\text{ref}}\sqrt{2M})))$ 内拟合锚点连续 Weibull 负对数生存度（NLS）：
-   $$\operatorname{NLS}(x) = -\ln\frac{\pi_{\text{tail}}}{2} + \frac{\ln K_{\text{ref}}}{3}\left(\frac{[x - q_0]_+}{q_1 - q_0}\right)^\gamma$$
+2. **极值尾标定与多层突触巩固**：受体算子对注意力几何 `(H_kv, G_fwd, G_rev, D)` 参数化，并行计算原尺度与双中心化球面注意力的截尾参考比，经 Rényi-α 逐头汇聚后在亚线性尾窗 $M_{\text{tail}} = \min(M, \max(32, \mathrm{round}(K_{\text{ref}}\sqrt{2M})))$ 内拟合锚点连续 Weibull 负对数生存度（NLS）：
+
+   $$
+   \mathrm{NLS}(x) = -\ln\frac{\pi_{\text{tail}}}{2} + \frac{\ln K_{\text{ref}}}{3}\left(\frac{[x - q_0]_+}{q_1 - q_0}\right)^\gamma
+   $$
+
    双几何与多层响应经 Šidák 有效重数校准及 Rényi 包络融合后，超出 $\theta_0$ 的微神经元对固化为对称突触电导 $g_{\text{syn}}$。流式小步追加时基于巩固统计量执行 `extend_online` 增量入图，规模达到 `consolidate_growth_ratio` 时自动执行全量巩固。
 3. **纯预填充查询转导**：查询词元与参考水塘统一套用后端 `chat_frame_ids` 聊天帧，单次截断预填充同时捕获用户语义跨度 `(Q_fwd_user, K_user)` 与轮次交接后缀 `Q_fwd_handoff`，在各 `sensory_layers` 完成双中心化球面与原尺度多通道 Weibull NLS 标定与跨层融合，输出每个微神经元的感觉驱动 $b_i$。
 4. **连续时间电导脉冲动力学与前缀组装**：微神经元膜电位由解析守恒参数驱动（漏电导 $g_L = \theta_0 + \ln 2$，兴奋反转电位 $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$，总稳态驱动 $D_i = b_i + \frac{E_{\text{exc}} g_{\text{den}, i}}{g_L + g_{\text{den}, i}}$），在稳态自适应阈值 $\theta(n) = \theta_0 + \kappa n$ 下按精确穿阈时间 $\Delta t = \ln\frac{D_i - V_i}{D_i - \theta(n)}$ 连续演化并沿突触电导触发多跳级联，最终按脉冲因果触发树与相邻槽连续合并规则拼装上下文前缀。
