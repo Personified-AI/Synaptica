@@ -15,6 +15,14 @@ Providing an associative long-term memory and context expansion system for LLMs,
 > In a production environment, you will likely (almost certainly) need to make engineering modifications and optimisations to it, such as adding auxiliary matching weights or mechanisms like diffusion recall.
 > This will ensure it is ultimately tailored to your needs and performs even better!
 
+$$
+\begin{gathered}
+\frac{\mathrm{d}V_i}{\mathrm{d}t} = b_i + \frac{E_{\mathrm{exc}}\,g_{\mathrm{den},i}(t)}{g_L + g_{\mathrm{den},i}(t)} - V_i, \qquad g_{\mathrm{den},i}(t) = \sum_{j \in \mathcal{S}(t)} g_{\mathrm{syn}}(j, i) \\[6pt]
+g_L = \theta_0 + \ln 2, \qquad E_{\mathrm{exc}} = \frac{1}{2}(3\theta_0 + \ln 2), \qquad \theta(n) = \theta_0 + \kappa n \\[6pt]
+\mathrm{NLS}(x) = -\ln\frac{\pi_{\mathrm{tail}}}{2} + \frac{\ln K_{\mathrm{ref}}}{3}\left(\frac{[x - q_0]_+}{q_1 - q_0}\right)^\gamma
+\end{gathered}
+$$
+
 ## Quick Start
 
 Requires PyTorch 2.x, `transformers>=4.56` (5.x for Qwen3.5), and a Hugging Face language model. Add the **parent directory** of this package (e.g. cloned as `Synaptica/` or `package/` inside the repository root) to `PYTHONPATH` and import by package name:
@@ -59,8 +67,12 @@ bot.save()
 ![Synaptica workflow](assets/workflow-en.png)
 
 1. **Micro-neuron grid & prefill receptor archive**: incoming token streams are segmented into `segment_tokens` (default `64`) storage slots with 64-bit content deduplication and subdivided into `micro_tokens` (default `16`) micro-neurons. Each write block prepends `tail_continuity_slots` trailing context slots and runs a single prefill pass truncated at `max(active_layers)` to extract per-layer `K`, `Q_fwd`, and optional reverse `Q_rev` prototypes (unrotated via exact orthogonal inverse RoPE and quantized around the initial mean $\mu_0$ as `int8` residuals $\mu_0 + \frac{r_{\text{i8}}}{127}\alpha_{\text{f16}}$), while maintaining an Algorithm-R reservoir of `reservoir_size` (default `32`) semantic reference spans.
-2. **Extreme-value tail calibration & multi-layer synaptic consolidation**: parameterized over arbitrary attention geometries `(H_kv, G_fwd, G_rev, D)`, each receptor computes trimmed-reference excess ratios in both raw and doubly-centered spherical spaces, pools heads via Rényi-$\alpha$, and fits an anchor-continuous Weibull negative log-survival (NLS) over the sub-linear tail window $M_{\text{tail}} = \min(M, \max(32, \operatorname{round}(K_{\text{ref}}\sqrt{2M})))$:
-   $$\operatorname{NLS}(x) = -\ln\frac{\pi_{\text{tail}}}{2} + \frac{\ln K_{\text{ref}}}{3}\left(\frac{[x - q_0]_+}{q_1 - q_0}\right)^\gamma$$
+2. **Extreme-value tail calibration & multi-layer synaptic consolidation**: parameterized over arbitrary attention geometries `(H_kv, G_fwd, G_rev, D)`, each receptor computes trimmed-reference excess ratios in both raw and doubly-centered spherical spaces, pools heads via Rényi-α, and fits an anchor-continuous Weibull negative log-survival (NLS) over the sub-linear tail window $M_{\text{tail}} = \min(M, \max(32, \mathrm{round}(K_{\text{ref}}\sqrt{2M})))$:
+
+   $$
+   \mathrm{NLS}(x) = -\ln\frac{\pi_{\text{tail}}}{2} + \frac{\ln K_{\text{ref}}}{3}\left(\frac{[x - q_0]_+}{q_1 - q_0}\right)^\gamma
+   $$
+
    Dual geometries and multiple receptor layers are combined through Šidák effective multiplicity and Rényi envelopes; micro-neuron pairs exceeding $\theta_0$ form symmetric synaptic conductances $g_{\text{syn}}$. Incremental writes wire new micro-neurons online via `extend_online` from cached consolidation statistics and trigger full re-consolidation once growth reaches `consolidate_growth_ratio`.
 3. **Pure-prefill query transduction**: the user query and reference reservoir spans are framed uniformly through `chat_frame_ids`; a single truncated prefill pass captures the user semantic span `(Q_fwd_user, K_user)` and turn-handoff suffix `Q_fwd_handoff`, calibrating multi-channel raw and doubly-centered spherical Weibull NLS across `sensory_layers` into per-neuron sensory drives $b_i$.
 4. **Continuous-time conductance spiking & prefix assembly**: micro-neuron membrane potentials evolve under shunting conductance dynamics with analytically derived leak $g_L = \theta_0 + \ln 2$, excitatory reversal potential $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$, and steady-state drive $D_i = b_i + \frac{E_{\text{exc}} g_{\text{den}, i}}{g_L + g_{\text{den}, i}}$. Under homeostatic threshold $\theta(n) = \theta_0 + \kappa n$, exact threshold-crossing intervals $\Delta t = \ln\frac{D_i - V_i}{D_i - \theta(n)}$ advance multi-hop spike cascades across synaptic conductances, ordering recalled slots into a causal recruitment tree with contiguous slot merging.
