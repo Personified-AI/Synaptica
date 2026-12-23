@@ -17,53 +17,53 @@
 
 ## 快速上手
 
-依赖 PyTorch 2.x、`transformers>=4.56`（Qwen3.5 需要 5.x），以及一个能返回中间层隐状态的 Hugging Face 因果语言模型。将本目录（如克隆为 `Synaptica/` 或在仓库内作为 `package/`）的**父目录**加入 `PYTHONPATH` 后按包名导入：
+依赖 PyTorch 2.x、`transformers>=4.56`（Qwen3.5 需要 5.x），以及一个 Hugging Face 语言模型。将本目录（如克隆为 `Synaptica/` 或在仓库内作为 `package/`）的**父目录**加入 `PYTHONPATH` 后按包名导入：
 
 ```bash
 pip install -r requirements.txt
 ```
 
 ```python
-from package.session import Synaptica, SynapticaConfig
-from package.snn.memory import SynapticaMemory
-from package.ann.llm.backend import QwenBackend
+from package import SNNConfig, Synaptica, SynapticaConfig, SynapticaMemory
+from package.ann.llm import QwenBackend
 
 cfg = SynapticaConfig(
     device="cuda:0",
-    layer=19,
+    synapse_layers=(15, 27),
+    sensory_layers=(3, 15, 27),
+    snn=SNNConfig(k_ref=36.0, theta_0=1.66, kappa=0.025, alpha=1.60),
     block_tokens=16384,
     segment_tokens=64,
-    attn_block=256,
 )
 backend = QwenBackend("/path/to/Qwen3.5-9B", device="cuda:0")
-memory = SynapticaMemory(input_size=cfg.num_neurons, num_slots=1)
+memory = SynapticaMemory(path="memory.syn8")
 bot = Synaptica(memory=memory, backend=backend, cfg=cfg, seed=0)
 
 with open("long_document.txt", encoding="utf-8") as f:
     bot.write(backend.tokenize(f.read()))
 
 qids = backend.tokenize("What did the third experiment conclude?")
-res = bot.ask(qids, question=qids)
+res = bot.ask(qids)
 print(res.generated)
 print(res.recalled[:10], res.context[:200])
-# 模型对问题的生成结果，以及命中的段编号与模型实际看到的提示词。
+bot.save()
 ```
 
-- `layer`：提取注意力的 decoder 层号，从 0 起算，`19` 表示第 20 层的输出；更换模型时按该模型的层数设置。
-- `block_tokens`：单次前向的最大 token 数。
-- `segment_tokens`：记忆的最小单位；建边与召回均以段为粒度。
-- `attn_block`：段级注意力聚合时的行块大小。
+- `synapse_layers`：用于构建微神经元突触电导图的预填充 decoder 层号元组（0 起算），更换模型时按该模型的全注意力层号设置。
+- `sensory_layers`：用于查询感觉转导的预填充 decoder 层号元组，`None` 时复用 `synapse_layers`。
+- `block_tokens`：单次写入预填充前向的最大 token 数。
+- `segment_tokens`：存储槽位的 token 粒度，槽内按 `micro_tokens`（默认 `16`）划分为微神经元。
 
 ## 工作原理
 
 ![Synaptica 工作流程](assets/workflow-zh.png)
 
-1. **槽内子区切分与注意力构图**：存储以 `segment_tokens`（默认 `64`）为槽位粒度，槽内按换行与句读边界自动切分为至多 `8` 个路由子区（`uint8` 位掩码）。每个写块前置因果三视野跨块桥接槽（`write_bridge_slots` 与 `pinned_slots`）后执行一次前向，对第 `layer` 层逐头注意力按子区做 Rényi-$\alpha$（默认 $\alpha = 3$）汇聚、因果列 IDF 加权、软底行峰值归一化与位置偏置扣除；保留显著子区边并将源/目标子区掩码打包进 `.syn8` 边表槽位字段的高 8 位。
-2. **词表各向同性索引**：从后端静态词嵌入提取词向量，经中心化与前 8 主成分剥离（All-but-the-Top）得到各向同性半精度单位向量，结合子词有效形态长度与背景近邻中位数密度自标定每个词元的门控权重，并按模型权重与分词器 SHA-256 指纹持久化缓存；记忆写入同步维护增量词元倒排表与前缀/后缀字典树。
-3. **序列对齐与子区锚点定位**：查询词元在各向同性空间展开近邻并与词形扩展取并集，经倒排表剪枝筛出候选段；查询段与候选段的双侧词元门控与余弦相似度构成局部对齐矩阵，沿对角线执行双侧连续子段最大正和（对角 Kadane）打分，定位命中区间对应的候选槽位与活跃子区掩码，经查询跨度覆盖与词元去重选出种子锚点。
-4. **多跳竞争脉冲召回**：以种子锚点的活跃子区掩码门控出边（仅当源槽活跃子区与边的源掩码相交时导通），以单位接力脉冲沿侧向边按每跳 `k-WTA` 配额（`kwta_schedule`）逐跳竞争传播，并按配置的邻接半径展开。当 `subspan_routing=False` 时走整槽膜电位阈值脉冲传播路径。
-5. **流式多头 `Q·K` 原型索引与互补召回**（`enable_kv_index=True`，面向全 NoPE / 混合 NoPE 模型深层跨上下文零字面重叠联想）：写入期在同一前向中按子区抽取 `K` 原型，以首块均值 $\mu_0$ 为锚保存 `int8` 残差方向、`fp16` 残差模长与精确滑动残差和，同时用 Algorithm-R 水塘采样维护 `32` 条多 token 历史查询 `Q`；查询期按滑动均值重中心化并用强度量均值配分函数 $\bar{Z}$ 惰性刷新背景分母 $B_{h,u}$，选出带 `kv_min_slot_gap` 事件间隔的互补锚点执行多跳 `k-WTA` 接力，与词面分支合并进召回前缀树。索引随 `.syn8` 单文件一并落盘与压缩。
-6. **生成奖励**：问答阶段按解码注意力质量取 `25%` 分位为切点，质量不低于切点的召回段记为奖励，其余记为惩罚：被奖励的本块段之间、问题槽到载体、问题槽到被奖励段之间新建侧向边；已有边按「质量 − 切点」调制。
+1. **微神经元网格与预填充受体归档**：输入词元流切分为 `segment_tokens`（默认 `64`）存储槽并做 64-bit 内容去重，槽内按 `micro_tokens`（默认 `16`）划分为微神经元。每个写块附带 `tail_continuity_slots` 个尾部连续上下文槽，在单次截断至 `max(active_layers)` 的预填充前向中抽取各层 `K`、`Q_fwd` 及可选反向 `Q_rev` 原型（经 `pre-RoPE` 正交逆旋转还原，按首块均值 $\mu_0$ 做 `int8` 残差量化 $\mu_0 + \frac{r_{\text{i8}}}{127}\alpha_{\text{f16}}$），同时以 Algorithm-R 水塘采样维护 `reservoir_size`（默认 `32`）条参考语义片段。
+2. **极值尾标定与多层突触巩固**：受体算子对注意力几何 `(H_kv, G_fwd, G_rev, D)` 参数化，并行计算原尺度与双中心化球面注意力的截尾参考比，经 Rényi-$\alpha$ 逐头汇聚后在亚线性尾窗 $M_{\text{tail}} = \min(M, \max(32, \operatorname{round}(K_{\text{ref}}\sqrt{2M})))$ 内拟合锚点连续 Weibull 负对数生存度（NLS）：
+   $$\operatorname{NLS}(x) = -\ln\frac{\pi_{\text{tail}}}{2} + \frac{\ln K_{\text{ref}}}{3}\left(\frac{[x - q_0]_+}{q_1 - q_0}\right)^\gamma$$
+   双几何与多层响应经 Šidák 有效重数校准及 Rényi 包络融合后，超出 $\theta_0$ 的微神经元对固化为对称突触电导 $g_{\text{syn}}$。流式小步追加时基于巩固统计量执行 `extend_online` 增量入图，规模达到 `consolidate_growth_ratio` 时自动执行全量巩固。
+3. **纯预填充查询转导**：查询词元与参考水塘统一套用后端 `chat_frame_ids` 聊天帧，单次截断预填充同时捕获用户语义跨度 `(Q_fwd_user, K_user)` 与轮次交接后缀 `Q_fwd_handoff`，在各 `sensory_layers` 完成双中心化球面与原尺度多通道 Weibull NLS 标定与跨层融合，输出每个微神经元的感觉驱动 $b_i$。
+4. **连续时间电导脉冲动力学与前缀组装**：微神经元膜电位由解析守恒参数驱动（漏电导 $g_L = \theta_0 + \ln 2$，兴奋反转电位 $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$，总稳态驱动 $D_i = b_i + \frac{E_{\text{exc}} g_{\text{den}, i}}{g_L + g_{\text{den}, i}}$），在稳态自适应阈值 $\theta(n) = \theta_0 + \kappa n$ 下按精确穿阈时间 $\Delta t = \ln\frac{D_i - V_i}{D_i - \theta(n)}$ 连续演化并沿突触电导触发多跳级联，最终按脉冲因果触发树与相邻槽连续合并规则拼装上下文前缀。
 
 ## 评测
 
@@ -71,101 +71,72 @@ print(res.recalled[:10], res.context[:200])
 
 ## API
 
-### `Synaptica(memory, backend, cfg=None, seed=0, encoder=None)`
+### `Synaptica(*, memory, backend, cfg=None, seed=0)`
 
 全部参数为关键字参数。
 
-- `memory`：`SynapticaMemory`，记忆本体。
-- `backend`：语言模型后端，至少实现 `embeddings_ids`、`truncated_hidden_attn`、`generate_ids`、`chat_frame_ids`、`decode_attention_mass`、`pad_token_id`、`decode`（或带 `decode` 的 `tokenizer`）。
-- `cfg`：`SynapticaConfig`，默认值即推荐配置。
-- `seed`：`int`，会话种子。
-- `encoder`：可选的全局只读共享 `SynapticaEncoder`（多会话并发服务时共享同一词表各向同性索引）。
+- `memory`：`SynapticaMemory`，记忆存储、微神经元图与受体归档实例。
+- `backend`：语言模型后端，实现 `truncated_hidden`（或 `capture_prefill_receptors`）、`generate_ids(prompts_are_ids=True)`、`chat_frame_ids`、`tokenize`、`decode` 与 `pad_token_id`。
+- `cfg`：`SynapticaConfig`，会话与模型层配置。
+- `seed`：`int`，参考水塘采样种子。
 
-| 方法                                                                | 说明                                                                                            |
-| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `write(ids)`                                                        | 等价于 `run(ids, mode="write")`                                                                 |
-| `ask(ids, **kw)`                                                    | 等价于 `run(ids, mode="qa", **kw)`，返回 `AskResult`                                            |
-| `run(ids, *, mode, question=None, question_span=None, system=None)` | `mode` 为 `"write"` 或 `"qa"`；`question` 接在召回前缀与当前块之后；`system` 传给后端的聊天模板 |
-| `reset()`                                                           | 重置节点膜电位与前向计数                                                                        |
-| `stats(result=None)`                                                | 返回统计字典                                                                                    |
-| `state_dict()` / `load_state_dict(state)`                           | 记忆与编码器存档；装载时校验编码器配置指纹                                                      |
-| `save(path)`                                                        | 把记忆写入单文件（见 `SynapticaMemory` 的 `path` 参数）                                         |
-| `compact(path=None)`                                                | 将追加写的 `.syn8` 原子压缩为紧凑单提交文件，返回前后字节数                                     |
-| `ram_bytes()` / `close()`                                           | 估算单会话常驻 CPU 内存占用（不含共享编码器）与释放 `.syn8` mmap/文件句柄                       |
+| 方法 | 说明 |
+| --- | --- |
+| `write(ids)` | 分块执行截断预填充受体采集并更新微神经元突触电导图，返回 `RunResult` |
+| `consolidate()` | 对当前全部微神经元执行分块全量突触巩固并刷新增量统计缓存 |
+| `recall(query_ids, *, system=None, slot_upper_bound=None)` | 执行纯预填充查询转导与连续时间电导脉冲求解，返回 `RecallResult` |
+| `ask(ids, *, question=None, question_span=None, system=None, persist_turn=False)` | 召回关联记忆槽组装提示词并调用后端生成，返回 `AskResult` |
+| `run(ids, *, mode="write", question=None, question_span=None, system=None, persist_turn=False)` | 统一入口，`mode` 取 `"write"` 或 `"qa"` |
+| `stats(result=None)` | 返回槽位数、微神经元数、原型数、突触边数与平均度统计字典 |
+| `state_dict()` / `load_state_dict(state)` | 内存态完整序列化与恢复 |
+| `save(path=None)` | 将新增段、微神经元突触边与受体归档提交至单文件 `.syn8` |
+| `compact(path=None)` | 将追加写 `.syn8` 原子重写为紧凑单提交文件，返回压缩前后字节数 |
+| `ram_bytes()` / `close()` | 估算常驻 CPU 内存字节数与释放 `.syn8` `mmap` / 文件句柄 |
+
+### `SNNConfig`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `k_ref` | `36.0` | 参考候选基数，控制亚线性尾窗尺度与 Weibull 尾锚点比 $\rho = K_{\text{ref}}^{-1/3}$ |
+| `theta_0` | `1.66` | 基础发放阈值（单位：nats），解析导出 $g_L = \theta_0 + \ln 2$ 与 $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$ |
+| `kappa` | `0.025` | 全局群体发放稳态自适应斜率 $\theta(n) = \theta_0 + \kappa n$ |
+| `alpha` | `1.60` | 逐头、跨通道与跨层融合的 Rényi 包络阶数 |
 
 ### `SynapticaConfig`
 
-| 字段                     | 默认值     | 说明                                                                      |
-| ------------------------ | ---------- | ------------------------------------------------------------------------- |
-| `block_tokens`           | `16384`    | 每个写块的长度（token）                                                   |
-| `segment_tokens`         | `64`       | 每段长度（token）                                                         |
-| `layer`                  | `19`       | 取注意力的 decoder 层号（0 起算）                                         |
-| `attn_block`             | `256`      | 分块注意力的行块大小                                                      |
-| `num_neurons`            | `8192`     | 编码器标称宽度                                                            |
-| `code_dim`               | `4096`     | 词嵌入输入维标称值                                                        |
-| `pulse_seed`             | `20240315` | 词表各向同性采样子空间与近邻参考集的随机种子                              |
-| `vocab_cache_dir`        | `None`        | 词表索引磁盘缓存目录，默认位于 `.syn8` 同目录 `.vocab_cache/`             |
-| `subspan_routing`        | `True`        | 启用槽内 `uint8` 子区切分、逐头 Rényi-$\alpha$ 构图与多跳 `k-WTA` 接力    |
-| `renyi_alpha`            | `3.0`         | 子区注意力聚合的 Rényi 阶数                                               |
-| `sub_out_degree`         | `3`           | 每个子区保留的出边上限                                                    |
-| `sub_max_in_degree`      | `6`           | 每个子区的入度上限                                                        |
-| `write_bridge_slots`     | `8`           | 写块前置的因果三视野跨块桥接槽数量（`0` 为关闭）                          |
-| `pinned_slots`           | `()`          | 写块桥接前缀中常驻保留的锚定槽位元组                                      |
-| `kwta_schedule`          | `(6, 4, 2)`   | 主召回路径每跳保留的 `k-WTA` 竞争胜出槽数                                 |
-| `enable_kv_index`        | `False`       | 启用流式多头 `Q·K` 原型索引与互补召回                                     |
-| `kv_pre_rope`            | `True`        | 捕获 `Q/K` 时对旋转位置编码施加精确正交逆变换                             |
-| `kv_anchor_k`            | `6`           | `Q·K` 互补分支选取的锚点槽数                                              |
-| `kv_min_slot_gap`        | `16`          | `Q·K` 互补锚点间的最小槽位事件间隔                                        |
-| `kv_kwta_schedule`       | `(3, 2)`      | `Q·K` 互补分支每跳保留的 `k-WTA` 胜出槽数                                 |
-| `kv_max_protos_per_subspan` | `4`        | 每个子区抽取的 `K` 原型向量上限                                           |
-| `kv_reservoir_size`      | `32`          | Algorithm-R 多 token 参考查询水塘容量                                     |
-| `kv_temperature`         | `0.08`        | 多头原型匹配的 softmax 温度                                               |
-| `seq_theta`              | `0.4`         | 锚段打分的余弦阈值                                                        |
-| `seq_steps`              | `6`        | 召回时的脉冲步数                                                          |
-| `graph_pos_debias`       | `1.0`      | 位置偏置衰减系数，`0` 为关闭                                              |
-| `graph_out_degree`       | `3`        | 每个 attender 保留的出边数                                                |
-| `graph_max_in_degree`    | `4`        | 每个目标的入度上限                                                        |
-| `graph_causal`           | `True`     | 是否按因果下三角与镜像规则构图（原生双向模型设 `False`）                  |
-| `graph_sym_debias`       | `False`    | 是否按对称相对距离 `\|i-j\|` 计算位置纠偏                                 |
-| `graph_mutual_boost`     | `0.0`      | 双向互注意几何均值增益系数                                                |
-| `unbiased`               | `False`    | 无纠偏模式快捷开关（自动设 `graph_pos_debias=0` 且 `graph_causal=False`） |
-| `skip_qa_forward`        | `True`     | 问答模式下跳过未使用的块编码前向                                          |
-| `graph_gate_keep`        | `0.5`      | 锚段游标门限的分位                                                        |
-| `ref_anchor_k`           | `5`        | 每轮召回保留的锚段数                                                      |
-| `recall_per_carrier_k`   | `1`        | 每个载体展开的候选段数                                                    |
-| `recall_neighbor_radius` | `0`        | 召回段邻接扩散半径（如 `1` 会同时带出 `s±1` 避免切块断句）                |
-| `gen_max_new_tokens`     | `512`      | 生成上限                                                                  |
-| `device`                 | `"cpu"`    | 计算设备                                                                  |
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `synapse_layers` | `(19,)` | 突触巩固使用的 decoder 层号（支持单层整数或层号元组，如 `(27, 47)`） |
+| `sensory_layers` | `None` | 查询转导使用的 decoder 层号（`None` 时复用 `synapse_layers`） |
+| `snn` | `SNNConfig()` | 四参数脉冲动力学与极值统计配置 |
+| `block_tokens` | `16384` | 单次写入前向的最大 token 数 |
+| `segment_tokens` | `64` | 每个存储槽的 token 长度（须为 `micro_tokens` 的整数倍） |
+| `micro_tokens` | `16` | 每个微神经元覆盖的 token 跨度 |
+| `protos_per_micro` | `4` | 每个微神经元均匀抽取的注意力原型向量上限 |
+| `reservoir_size` | `32` | Algorithm-R 参考查询水塘容量 |
+| `tail_continuity_slots` | `2` | 跨写块前置的尾部连续上下文槽数 |
+| `consolidate_growth_ratio` | `1.25` | 触发自动全量重巩固的微神经元规模增长比 |
+| `pre_rope` | `True` | 截获 `Q/K` 时对旋转位置编码施加正交逆变换 |
+| `handoff_frame` | `True` | 查询转导时拼接后端聊天帧后缀提取轮次交接探针 `Q_fwd_handoff` |
+| `enable_thinking` | `False` | 构造聊天帧时传给后端 `chat_frame_ids` 的思维链开关 |
+| `recall_neighbor_radius` | `0` | 召回槽邻接展开半径 |
+| `gen_max_new_tokens` | `512` | `ask()` 生成阶段的最大新增 token 数 |
+| `device` | `"cpu"` | 突触巩固与查询转导张量计算设备（如 `"cuda:0"`） |
 
-### `SynapticaMemory(input_size, num_slots, *, ...)`
+### `SynapticaMemory(*, path=None, segment_tokens=64, micro_tokens=16, reservoir_size=32, seed=0, store=None)`
 
-`input_size` 必须等于编码器的 `num_neurons`；`num_slots` 为初始槽位容量，写入时按需扩容。其余关键字参数：`device=None`、`lateral_cfg=None`、`store=None`、`max_cached_segments=0`、`path=None`。`lateral_cfg` 决定侧向边与召回参数，`store` 可换成 `SegmentStore` 做磁盘落盘。
+管理 `segment_tokens` 词元段、微神经元网格 `MicroGrid`、多层量化受体归档 `ReceptorArchive` 与对称微神经元电导邻接表。
 
-`path` 指向单文件记忆：文件不存在则新建，存在则载入 `mem`、侧向边、去重索引与元数据，段词元序列留在文件里由 `mmap` 按需读取并在会话内构建向量化索引与增量倒排表。写入落在会话内存中，调用 `save(path=None)` 提交；每次提交写一个带 CRC 的 commit 槽（双槽交替），被截断的文件回落到上一个 commit。词表各向同性索引按模型权重与分词器 SHA-256 指纹独立落盘缓存，切换模型时自动失效重建。
-
-### `LateralConfig`
-
-| 字段                        | 默认值 | 说明                     |
-| --------------------------- | ------ | ------------------------ |
-| `alpha`                     | `1.0`  | 新边权重缩放             |
-| `max_weight`                | `2.0`  | 边权上限（正负同界）     |
-| `max_out_degree`            | `6`    | 每个源节点保留的出边数   |
-| `max_new_edges_per_segment` | `2`    | 每段跨前缀新增边预算     |
-| `lr`                        | `10.0` | 权重学习率               |
-| `decay`                     | `0.01` | 权重衰减                 |
-| `neg_gain`                  | `0.0`  | 负边增益                 |
-| `attn_q`                    | `0.25` | 生成注意力质量的分位切点 |
-| `recall_fire_theta`         | `0.7`  | 召回阈值比例             |
-| `mem_beta`                  | `0.5`  | 膜电位保留系数           |
-| `pfc_z_coef`                | `0.40` | 召回增益的 z 系数        |
+传入 `path` 时启用单文件 `.syn8` 存储：文件不存在则创建，存在则载入微神经元电导边、受体归档、64-bit 去重表与段索引，原始词元段保留在磁盘由 `mmap` 按需读取。每次 `save()` 以双提交槽交替写入带 CRC32 校验的 commit 记录，异常中断或尾部截断时自动回退至最近一次完整提交。
 
 ### 后端
 
-`QwenBackend(model_path, *, device=None, dtype=torch.bfloat16, lazy=False, attn_implementation=None, device_map=None, max_memory=None, expand_kv_in_generate=None, load_in_8bit=False)`
-该后端为 Qwen3.5 架构设计，实现了上述契约。接入其他模型时实现同名方法即可，需求：
+`QwenBackend(model_path, *, device=None, dtype=torch.bfloat16, lazy=False, attn_implementation=None, device_map=None, max_memory=None, expand_kv_in_generate=None, load_in_8bit=False, trust_remote_code=False)`
 
-1. `truncated_hidden_attn` 必须返回该层在纯输入序列上的段级注意力图
-2. `generate_ids` 必须支持 `prompts_are_ids=True`。
+适配 Qwen3.5 及标准 Hugging Face 因果 MHA/GQA 模型。接入自定义模型或双向预填充模型时，实现以下任一预填充接口及基础生成方法即可：
+
+1. 标准 Hugging Face 模型：暴露 `text_model` 与 `truncated_hidden(input_ids, layer, attention_mask=..., full_attn_mask=...)`，捕获层自动挂载 `ALL_ATTENTION_FUNCTIONS` 与 `rotary_emb` 逆旋转钩子单遍提取多层 `(Q_fwd, K)`（双向注意力模块可通过 `query_rev` 关键字参数或 `_last_query_rev` 属性传入反向查询）。
+2. 自定义后端：直接实现 `capture_prefill_receptors(input_ids, layers, *, pre_rope=True)`，返回 `{layer: {"q_fwd": Tensor[T, H_q, D], "k": Tensor[T, H_kv, D], "q_rev": Optional[Tensor[T, H_rev, D]]}}`，同时提供 `generate_ids(..., prompts_are_ids=True)`、`chat_frame_ids`、`tokenize`、`decode` 与 `pad_token_id`。
 
 我们非常欢迎开源社区为我们提供其他模型架构的后端！
 
@@ -173,26 +144,21 @@ print(res.recalled[:10], res.context[:200])
 
 ```
 ./
-├── session.py          # Synaptica、SynapticaConfig、结果类型
+├── __init__.py         # 顶层导出
+├── session.py          # Synaptica、SynapticaConfig 与会话编排
 ├── types.py            # Span 等共享类型
-├── segmenter.py        # 分块切段与槽内子区切分
+├── segmenter.py        # 写块定长切段
 ├── ann/
-│   ├── attention_graph.py   # 段/子区注意力图与 Rényi 聚合
-│   ├── kv_index.py          # 流式多头 Q·K 原型索引与惰性重标定
-│   ├── encoder.py           # 编码器与词表索引绑定
-│   ├── vocab_index.py       # 词表各向同性索引与倒排剪枝
-│   ├── seq_match.py         # 双侧对角序列对齐与锚点去重
-│   ├── gen_attn_reward.py   # 生成注意力奖励
-│   ├── chunked_attn.py      # 分块注意力
-│   ├── fast_attn.py         # GQA 展开注意力
+│   ├── receptor.py     # 多几何受体、Weibull-Šidák-Rényi 标定与 int8 原型归档
+│   ├── fast_attn.py    # GQA 展开 SDPA 加速
 │   └── llm/
-│       ├── backend.py       # 语言模型后端
-│       └── capture.py       # 注意力捕获
+│       ├── backend.py  # Hugging Face 语言模型后端
+│       └── capture.py  # 单遍截断多层预填充受体捕获与正交逆 RoPE
 └── snn/
-    ├── memory.py        # 记忆本体与召回
-    ├── memfile.py       # 单文件 .syn8 存储与 mmap
-    ├── node.py          # 突触矩阵与侧向边
-    └── store.py         # 段落盘
+    ├── dynamics.py     # SNNConfig、MicroGrid 与连续时间电导求解器 ConductanceSNN
+    ├── memory.py       # SynapticaMemory 记忆本体与持久化调度
+    ├── memfile.py      # 单文件 .syn8 双槽 CRC32 存储与 mmap
+    └── store.py        # 独立词元段落盘存储
 ```
 
 ## 许可证

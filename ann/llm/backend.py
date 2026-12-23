@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -7,10 +6,10 @@ import torch
 
 DEFAULT_MODEL_PATH = "models/Qwen3.5-2B"
 
-from .capture import capture_chunked, _DecodeMassAggregator
+__all__ = ["DEFAULT_MODEL_PATH", "QwenBackend"]
+
 
 class QwenBackend:
-
     def __init__(
         self,
         model_path: str = DEFAULT_MODEL_PATH,
@@ -23,6 +22,7 @@ class QwenBackend:
         max_memory: Optional[Dict[Any, str]] = None,
         expand_kv_in_generate: Optional[bool] = None,
         load_in_8bit: bool = False,
+        trust_remote_code: bool = False,
     ) -> None:
         self.model_path = str(model_path)
         self.dtype = dtype
@@ -30,11 +30,11 @@ class QwenBackend:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = device
         self.attn_implementation = attn_implementation
-
         self.device_map = device_map
         self.max_memory = max_memory
-
         self.load_in_8bit = bool(load_in_8bit)
+        self.trust_remote_code = bool(trust_remote_code)
+
         self.tokenizer = None
         self.model = None
 
@@ -49,10 +49,12 @@ class QwenBackend:
 
         from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(self.model_path)
+        tokenizer = AutoTokenizer.from_pretrained(
+            self.model_path,
+            trust_remote_code=self.trust_remote_code,
+        )
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
-
         tokenizer.padding_side = "left"
 
         if self.device_map is None:
@@ -63,6 +65,8 @@ class QwenBackend:
                 kwargs["max_memory"] = self.max_memory
         if self.attn_implementation:
             kwargs["attn_implementation"] = self.attn_implementation
+        if self.trust_remote_code:
+            kwargs["trust_remote_code"] = True
         if self.load_in_8bit:
             from transformers import BitsAndBytesConfig
 
@@ -73,7 +77,15 @@ class QwenBackend:
         except ImportError:
             from transformers import AutoModelForCausalLM as _ModelCls
 
-        model = _ModelCls.from_pretrained(self.model_path, **kwargs)
+        try:
+            model = _ModelCls.from_pretrained(self.model_path, **kwargs)
+        except Exception:
+            from transformers import AutoModelForCausalLM
+
+            if _ModelCls is AutoModelForCausalLM:
+                raise
+            model = AutoModelForCausalLM.from_pretrained(self.model_path, **kwargs)
+
         model.eval()
         model.requires_grad_(False)
 
@@ -99,7 +111,8 @@ class QwenBackend:
             if hd:
                 return int(hd)
             return int(getattr(cfg, "hidden_size", 4096)) // int(
-                getattr(cfg, "num_attention_heads", 32))
+                getattr(cfg, "num_attention_heads", 32)
+            )
         except Exception:
             return 128
 
@@ -112,13 +125,13 @@ class QwenBackend:
             return False
         if heads <= 0 or kv_heads >= heads:
             return False
-        L = 8192
+        seq_len = 8192
         d = self._head_dim_guess
 
         try:
-            _need = int(heads) * L * L * 4 * 2
-            _free, _total = torch.cuda.mem_get_info(self.device)
-            if _free < int(_need * 1.2):
+            need = int(heads) * seq_len * seq_len * 4 * 2
+            free, _total = torch.cuda.mem_get_info(self.device)
+            if free < int(need * 1.2):
                 return False
         except Exception:
             pass
@@ -129,23 +142,24 @@ class QwenBackend:
                 torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats()
                 base = float(torch.cuda.memory_allocated())
-                q = torch.randn(1, heads, L, d, dtype=torch.float16, device=self.device)
-                k = torch.randn(1, kv_heads, L, d, dtype=torch.float16, device=self.device)
-                v = torch.randn(1, kv_heads, L, d, dtype=torch.float16, device=self.device)
+                q = torch.randn(1, heads, seq_len, d, dtype=torch.float16, device=self.device)
+                k = torch.randn(1, kv_heads, seq_len, d, dtype=torch.float16, device=self.device)
+                v = torch.randn(1, kv_heads, seq_len, d, dtype=torch.float16, device=self.device)
                 try:
                     if expand:
                         g = max(1, heads // kv_heads)
                         k, v = _repeat_kv(k, g), _repeat_kv(v, g)
                     torch.nn.functional.scaled_dot_product_attention(
-                        q, k, v, **({} if expand else {"enable_gqa": True}))
+                        q, k, v, **({} if expand else {"enable_gqa": True})
+                    )
                 finally:
                     del q, k, v
                 peak = float(torch.cuda.max_memory_allocated())
                 torch.cuda.empty_cache()
                 return (peak - base) / 2**30, peak / 2**30
 
-            inc_native, abs_native = peak_of(False)
-            inc_expand, abs_expand = peak_of(True)
+            inc_native, _ = peak_of(False)
+            inc_expand, _ = peak_of(True)
             torch.cuda.reset_peak_memory_stats()
             return bool(inc_expand > 0 and inc_native > 5.0 * inc_expand)
         except Exception:
@@ -177,6 +191,19 @@ class QwenBackend:
     def hidden_size(self) -> int:
         return int(self.text_model.config.hidden_size)
 
+    @property
+    def pad_token_id(self) -> int:
+        self.load()
+        tok = self.tokenizer
+        if tok is None:
+            raise RuntimeError("tokenizer is not loaded")
+        pid = getattr(tok, "pad_token_id", None)
+        if pid is None:
+            pid = getattr(tok, "eos_token_id", None)
+        if pid is None:
+            raise RuntimeError("tokenizer has neither pad_token_id nor eos_token_id")
+        return int(pid)
+
     @torch.no_grad()
     def embeddings_ids(self, ids: Sequence[int]) -> torch.Tensor:
         self.load()
@@ -186,9 +213,11 @@ class QwenBackend:
 
     def tokenize(self, text: str, *, add_special_tokens: bool = False) -> List[int]:
         self.load()
-        return list(
-            self.tokenizer(text, add_special_tokens=add_special_tokens)["input_ids"]
-        )
+        return list(self.tokenizer(text, add_special_tokens=add_special_tokens)["input_ids"])
+
+    def decode(self, ids: Sequence[int], *, skip_special_tokens: bool = False) -> str:
+        self.load()
+        return str(self.tokenizer.decode([int(x) for x in ids], skip_special_tokens=skip_special_tokens))
 
     def tokenize_batch(
         self,
@@ -286,8 +315,8 @@ class QwenBackend:
         self.load()
         sequences = [list(seq) for seq in sequences]
         wanted = list(range(-1, self.num_layers)) if layers is None else list(layers)
-        pad_id = int(self.tokenizer.pad_token_id)
-        results: List[Dict[int, torch.Tensor]] = [None] * len(sequences)
+        pad_id = self.pad_token_id
+        results: List[Dict[int, torch.Tensor]] = [{} for _ in range(len(sequences))]
 
         for start in range(0, len(sequences), max(1, batch_size)):
             chunk = sequences[start : start + max(1, batch_size)]
@@ -317,7 +346,7 @@ class QwenBackend:
         *,
         full_attn_mask: bool = True,
     ) -> torch.Tensor:
-        model = self._require_model()
+        self._require_model()
         text_model = self.text_model
         if input_ids.dim() == 1:
             input_ids = input_ids.unsqueeze(0)
@@ -344,7 +373,7 @@ class QwenBackend:
                 from transformers.masking_utils import create_causal_mask
 
                 causal_mask = None
-                if full_attn_mask:
+                if full_attn_mask or attention_mask is not None:
                     causal_mask = create_causal_mask(
                         config=text_model.config,
                         inputs_embeds=embeds,
@@ -358,7 +387,12 @@ class QwenBackend:
                     else causal_mask
                 )
                 layer_types = getattr(text_model.config, "layer_types", None)
-                position_embeddings = text_model.rotary_emb(embeds, position_ids[1:])
+                try:
+                    position_embeddings = text_model.rotary_emb(embeds, text_position_ids)
+                    if position_embeddings[0].dim() != 3:
+                        position_embeddings = text_model.rotary_emb(embeds, position_ids[1:])
+                except Exception:
+                    position_embeddings = text_model.rotary_emb(embeds, position_ids[1:])
 
                 hidden = embeds
                 for index in range(int(layer) + 1):
@@ -367,7 +401,7 @@ class QwenBackend:
                         layer_types is not None and layer_types[index] == "linear_attention"
                     )
                     layer_mask = linear_mask if is_linear else causal_mask
-                    hidden = decoder_layer(
+                    layer_out = decoder_layer(
                         hidden,
                         position_embeddings=position_embeddings,
                         attention_mask=layer_mask,
@@ -375,6 +409,7 @@ class QwenBackend:
                         past_key_values=None,
                         use_cache=False,
                     )
+                    hidden = layer_out[0] if isinstance(layer_out, tuple) else layer_out
 
                 if int(layer) == self.num_layers - 1:
                     hidden = text_model.norm(hidden)
@@ -384,88 +419,6 @@ class QwenBackend:
             with _expand_kv(self.text_model.config):
                 return _run()
         return _run()
-
-    @property
-    def pad_token_id(self) -> int:
-        tok = self.tokenizer
-        if tok is None:
-            raise RuntimeError("tokenizer 未加载，无法确定 pad_token_id")
-        pid = getattr(tok, "pad_token_id", None)
-        if pid is None:
-            pid = getattr(tok, "eos_token_id", None)
-        if pid is None:
-            raise RuntimeError("tokenizer 既没有 pad_token_id 也没有 eos_token_id")
-        return int(pid)
-
-    def truncated_hidden_attn(
-        self,
-        input_ids: torch.Tensor,
-        layer: int,
-        *,
-        attention_mask: Optional[torch.Tensor] = None,
-        spans: Sequence[Tuple[int, int]],
-        attn_cfg: Any,
-        row_block: int = 512,
-        sub_spans: Optional[Sequence[Tuple[int, int]]] = None,
-        sub_owners: Optional[Sequence[int]] = None,
-        sub_bits: Optional[Sequence[int]] = None,
-        token_valid_mask: Optional[Sequence[bool]] = None,
-        kv_collector: Optional[Any] = None,
-    ) -> Tuple[torch.Tensor, Any]:
-        return capture_chunked(
-            self,
-            input_ids,
-            int(layer),
-            spans,
-            attn_cfg,
-            int(row_block),
-            attention_mask,
-            sub_spans=sub_spans,
-            sub_owners=sub_owners,
-            sub_bits=sub_bits,
-            token_valid_mask=token_valid_mask,
-            kv_collector=kv_collector,
-        )
-
-    def decode_attention_mass(
-        self,
-        *,
-        total_ids: Sequence[int],
-        layer: int,
-        spans: Sequence[Tuple[int, int]] = (),
-        slots: Sequence[int] = (),
-        prompt_len: int = 0,
-        gen_len: int = 0,
-        row_block: int = 512,
-    ) -> Dict[int, float]:
-        total = [int(x) for x in total_ids]
-        n_total = len(total)
-        spans = [(int(a), int(b)) for a, b in spans]
-        slots = [int(s) for s in slots]
-        if not total:
-            return {}
-        if len(spans) != len(slots):
-            raise ValueError(f"段数 {len(spans)} 与槽数 {len(slots)} 不一致")
-        if int(prompt_len) + int(gen_len) != n_total:
-            raise ValueError(
-                f"prompt_len({prompt_len}) + gen_len({gen_len}) != len(total_ids)"
-                f"({n_total})"
-            )
-        for a, b in spans:
-            if not 0 <= a < b <= n_total:
-                raise ValueError(f"非法 span ({a},{b})，len(total_ids)={n_total}")
-
-        from ..chunked_attn import chunked_attention
-
-        aggregator = _DecodeMassAggregator(spans, n_total, int(prompt_len))
-        with chunked_attention(
-            self.text_model.config,
-            int(layer),
-            aggregator,
-            block=int(row_block),
-        ):
-            self.truncated_hidden(torch.tensor(total), int(layer), full_attn_mask=False)
-        return aggregator.result(slots)
 
     def generate_ids(
         self,
@@ -483,7 +436,6 @@ class QwenBackend:
         outputs: List[str] = []
         id_outputs: List[List[int]] = []
         if mode_is_ids:
-
             p = list(prompts)
             if p and not isinstance(p[0], (list, tuple)):
                 rows: List[Any] = [p]
@@ -497,58 +449,61 @@ class QwenBackend:
             if mode_is_ids:
                 bs = len(chunk)
                 maxlen = max(len(r) for r in chunk)
-                pad_id = int(getattr(self.tokenizer, "pad_token_id", 0) or 0)
+                pad_id = self.pad_token_id
                 input_ids = torch.full(
                     (bs, maxlen), pad_id, dtype=torch.long, device=self.device
                 )
                 attn = torch.zeros((bs, maxlen), dtype=torch.long, device=self.device)
                 for i, r in enumerate(chunk):
-                    input_ids[i, : len(r)] = torch.tensor(
+                    offset = maxlen - len(r)
+                    input_ids[i, offset:] = torch.tensor(
                         r, dtype=torch.long, device=self.device
                     )
-                    attn[i, : len(r)] = 1
+                    attn[i, offset:] = 1
                 batch = {"input_ids": input_ids, "attention_mask": attn}
             else:
                 batch = self.tokenize_batch(chunk)
-            _kv_cache = None
+            kv_cache = None
             if prefill_chunk and int(prefill_chunk) > 0:
-                _ids0 = batch["input_ids"]
-                if int(_ids0.shape[1]) > int(prefill_chunk):
-                    _kv_cache = self._prefill_in_chunks(
-                        _ids0, batch["attention_mask"], int(prefill_chunk)
+                ids0 = batch["input_ids"]
+                if int(ids0.shape[1]) > int(prefill_chunk):
+                    kv_cache = self._prefill_in_chunks(
+                        ids0, batch["attention_mask"], int(prefill_chunk)
                     )
                     batch = {
-                        "input_ids": _ids0[:, -1:].contiguous(),
+                        "input_ids": ids0[:, -1:].contiguous(),
                         "attention_mask": torch.ones(
-                            (int(_ids0.shape[0]), int(_ids0.shape[1])),
+                            (int(ids0.shape[0]), int(ids0.shape[1])),
                             dtype=torch.long,
-                            device=_ids0.device,
+                            device=ids0.device,
                         ),
                     }
-            _kv_kwargs: Dict[str, Any] = (
-                {} if _kv_cache is None else {"past_key_values": _kv_cache}
+            kv_kwargs: Dict[str, Any] = (
+                {} if kv_cache is None else {"past_key_values": kv_cache}
             )
-            use_expand = (self.expand_kv_in_generate if expand_kv is None
-                          else bool(expand_kv))
+            use_expand = (
+                self.expand_kv_in_generate if expand_kv is None else bool(expand_kv)
+            )
 
-            _eos = getattr(self.tokenizer, "eos_token_id", None)
-            _pad = getattr(self.tokenizer, "pad_token_id", None)
-            _stop: Dict[str, Any] = {"use_cache": True}
-            if _eos is not None:
-                _stop["eos_token_id"] = int(_eos)
-            if _pad is not None:
-                _stop["pad_token_id"] = int(_pad)
+            eos = getattr(self.tokenizer, "eos_token_id", None)
+            pad = getattr(self.tokenizer, "pad_token_id", None)
+            stop: Dict[str, Any] = {"use_cache": True}
+            if eos is not None:
+                stop["eos_token_id"] = int(eos)
+            if pad is not None:
+                stop["pad_token_id"] = int(pad)
             with torch.inference_mode():
                 if use_expand:
                     from ..fast_attn import expand_kv_attention
+
                     with expand_kv_attention(self.text_model.config):
                         generated = model.generate(
                             **batch,
                             max_new_tokens=int(max_new_tokens),
                             do_sample=bool(do_sample),
                             return_dict_in_generate=True,
-                            **_stop,
-                            **_kv_kwargs,
+                            **stop,
+                            **kv_kwargs,
                         )
                 else:
                     generated = model.generate(
@@ -556,17 +511,16 @@ class QwenBackend:
                         max_new_tokens=int(max_new_tokens),
                         do_sample=bool(do_sample),
                         return_dict_in_generate=True,
-                        **_stop,
-                        **_kv_kwargs,
+                        **stop,
+                        **kv_kwargs,
                     )
-            generated = generated.sequences
-            new_tokens = generated[:, batch["input_ids"].shape[1] :]
+            generated_seq = generated.sequences
+            new_tokens = generated_seq[:, batch["input_ids"].shape[1] :]
             outputs.extend(
                 self.tokenizer.batch_decode(new_tokens, skip_special_tokens=True)
             )
             id_outputs.extend([[int(t) for t in row] for row in new_tokens.tolist()])
         if len(rows) == 1:
-
             return outputs[:1], id_outputs[:1]
         return outputs, id_outputs
 
@@ -597,12 +551,19 @@ class QwenBackend:
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": content})
-        return self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=enable_thinking,
-        )
+        try:
+            return self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=enable_thinking,
+            )
+        except TypeError:
+            return self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
 
     def chat_ids(
         self,

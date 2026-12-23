@@ -299,7 +299,7 @@ class MemoryFile:
             raise MemoryFileError("二进制块 CRC 校验失败")
         return buf
 
-    def append_segment(self, slot: int, ids: Sequence[int], bitmap: Optional[bytes]) -> None:
+    def append_segment(self, slot: int, ids: Sequence[int], bitmap: Optional[bytes] = None) -> None:
         s = int(slot)
         if s < 0:
             raise MemoryFileError(f"槽位不能为负：{s}")
