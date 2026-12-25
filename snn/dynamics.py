@@ -40,6 +40,10 @@ class SNNConfig:
     def e_exc(self) -> float:
         return 0.5 * (3.0 * float(self.theta_0) + math.log(2.0))
 
+    @property
+    def e_soma(self) -> float:
+        return 2.0 * self.e_exc
+
 
 class MicroGrid:
     def __init__(self, segment_tokens: int = 64, micro_tokens: int = 16) -> None:
@@ -133,9 +137,12 @@ class ConductanceSNN:
         b: Tensor,
         adj: Dict[int, Dict[int, float]],
         *,
+        owner_slots: Optional[Sequence[int]] = None,
         allowed_mask: Optional[np.ndarray] = None,
     ) -> List[int]:
-        fired_order, _, _ = self._integrate(b, adj, allowed_mask=allowed_mask)
+        fired_order, _, _ = self._integrate(
+            b, adj, owner_slots=owner_slots, allowed_mask=allowed_mask
+        )
         return fired_order
 
     def solve_trace(
@@ -147,7 +154,7 @@ class ConductanceSNN:
         allowed_mask: Optional[np.ndarray] = None,
     ) -> SpikeTrace:
         fired_micros, best_pre, fired_drives = self._integrate(
-            b, adj, allowed_mask=allowed_mask
+            b, adj, owner_slots=owner_slots, allowed_mask=allowed_mask
         )
         recalled_slots: List[int] = []
         slot_drives: List[float] = []
@@ -187,6 +194,7 @@ class ConductanceSNN:
         b: Tensor,
         adj: Dict[int, Dict[int, float]],
         *,
+        owner_slots: Optional[Sequence[int]] = None,
         allowed_mask: Optional[np.ndarray] = None,
     ) -> Tuple[List[int], np.ndarray, List[float]]:
         n_m = int(b.numel())
@@ -207,21 +215,29 @@ class ConductanceSNN:
         act_list: List[int] = []
         fired_order: List[int] = []
         fired_drives: List[float] = []
+        fired_slots: set[int] = set()
 
         cfg = self.cfg
-        leak = cfg.leak
-        e_exc = cfg.e_exc
+        th0 = float(cfg.theta_0)
+        kap = float(cfg.kappa)
+        leak = float(cfg.leak)
+        e_exc = float(cfg.e_exc)
+        e_soma = float(cfg.e_soma)
+        k_soma = e_soma - th0
+
+        b_soma = np.where(b_arr > 0.0, (e_soma * b_arr) / (k_soma + b_arr), 0.0)
 
         for i in range(n_m):
-            if (allowed_mask is None or bool(allowed_mask[i])) and b_arr[i] > 0.0:
+            if (allowed_mask is None or bool(allowed_mask[i])) and b_soma[i] > 0.0:
                 in_act[i] = True
                 act_list.append(i)
 
         def drive(i: int) -> float:
-            return b_arr[i] + ((e_exc * g_den[i]) / (leak + g_den[i]) if g_den[i] > 0.0 else 0.0)
+            gd = g_den[i]
+            return b_soma[i] + ((e_exc * gd) / (leak + gd) if gd > 0.0 else 0.0)
 
         while True:
-            th_eff = cfg.theta_0 + cfg.kappa * float(len(fired_order))
+            th_eff = th0 + kap * float(len(fired_slots))
             best_dt = float("inf")
             best_i = -1
             best_drv = -1.0
@@ -251,10 +267,13 @@ class ConductanceSNN:
 
             cand = best_i
             fired[cand] = True
-            if b_arr[cand] > th_eff:
+            if b_soma[cand] > th_eff:
                 best_pre[cand] = -1
             fired_order.append(cand)
-            fired_drives.append(float(best_drv))
+            gd_cand = g_den[cand]
+            v_den_cand = (e_exc * gd_cand) / (leak + gd_cand) if gd_cand > 0.0 else 0.0
+            fired_drives.append(float(b_arr[cand] + v_den_cand))
+            fired_slots.add(int(owner_slots[cand]) if owner_slots is not None else cand)
 
             for nb, g_syn in adj.get(cand, {}).items():
                 if fired[nb] or (allowed_mask is not None and not bool(allowed_mask[nb])):

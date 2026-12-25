@@ -523,101 +523,98 @@ class Synaptica:
                 ids.pop()
         return ids
 
-    @staticmethod
-    def _tree_parents(
-        edges: Sequence[Tuple[int, int, float]],
-        keep: Set[int],
-    ) -> Dict[int, int]:
-        best: Dict[int, Tuple[int, float]] = {}
-        for src, dst, w in edges:
-            s, d = int(src), int(dst)
-            if s == d or s not in keep or d not in keep:
-                continue
-            prev = best.get(d)
-            wf = float(w)
-            if prev is None or wf > prev[1]:
-                best[d] = (s, wf)
-
-        parent: Dict[int, int] = {d: s for d, (s, _) in best.items()}
-        for node in list(parent):
-            cur = node
-            visited = {cur}
-            while cur in parent:
-                nxt = parent[cur]
-                if nxt in visited:
-                    del parent[cur]
-                    break
-                visited.add(nxt)
-                cur = nxt
-        return parent
-
     def _assemble_prefix(
         self,
         recalled: Sequence[int],
         edges: Sequence[Tuple[int, int, float]] = (),
+        fired_micros: Sequence[int] = (),
     ) -> Dict[str, Any]:
-        slots_uniq = list(dict.fromkeys(int(s) for s in recalled))
-        if not slots_uniq:
+        _ = edges
+        slots_sorted = sorted(set(int(s) for s in recalled))
+        if not slots_sorted:
             return {"ids": [], "spans": [], "used": []}
 
-        keep = set(slots_uniq)
-        parent = self._tree_parents(edges, keep)
-        children: Dict[int, List[int]] = {}
-        roots: List[int] = []
-        for sl in slots_uniq:
-            if sl in parent:
-                children.setdefault(parent[sl], []).append(sl)
-            else:
-                roots.append(sl)
+        seg_tok = int(self.cfg.segment_tokens)
+        mic_tok = int(self.cfg.micro_tokens)
+        bins_per_slot = seg_tok // mic_tok
+        grid = self.memory.grid
 
-        order: List[int] = []
-        depth_of: Dict[int, int] = {}
-        stack = [(r, 0) for r in reversed(roots)]
-        while stack:
-            node, depth = stack.pop()
-            order.append(node)
-            depth_of[node] = depth
-            stack.extend((ch, depth + 1) for ch in reversed(children.get(node, ())))
+        slot_tokens: Dict[int, List[int]] = {}
+        def _get_clean(s: int) -> List[int]:
+            toks = slot_tokens.get(s)
+            if toks is None:
+                toks = self._clean_slot_tokens(s) if self.memory.has_slot(s) else []
+                slot_tokens[s] = toks
+            return toks
 
-        runs: List[List[int]] = []
-        for x in sorted(keep):
-            if runs and x == runs[-1][-1] + 1:
-                runs[-1].append(x)
-            else:
-                runs.append([x])
-
-        pos = {x: i for i, x in enumerate(order)}
-        runs.sort(key=lambda g: min(pos.get(x, 10**9) for x in g))
-        merged_order: List[int] = []
-        merged_depth: Dict[int, int] = {}
-        for g in runs:
-            d = min(depth_of.get(x, 0) for x in g)
-            for x in g:
-                merged_order.append(x)
-                merged_depth[x] = d
-
-        indent_cache: Dict[int, List[int]] = {}
-        prefix_ids: List[int] = []
-        prefix_spans: List[Span] = []
         used: List[int] = []
-
-        for idx, slot in enumerate(merged_order):
-            sub = self._clean_slot_tokens(slot)
+        active_bins: Set[Tuple[int, int]] = set()
+        for s in slots_sorted:
+            sub = _get_clean(s)
             if not sub:
                 continue
-            is_contiguous = idx > 0 and slot == merged_order[idx - 1] + 1
-            a = len(prefix_ids)
-            if not is_contiguous:
-                d = merged_depth.get(slot, 0)
-                ind = indent_cache.get(d)
-                if ind is None:
-                    ind = [int(x) for x in self.backend.tokenize("\n" + "  " * d)]
-                    indent_cache[d] = ind
-                if prefix_ids or d > 0:
-                    prefix_ids.extend(ind)
-            prefix_ids.extend(sub)
-            prefix_spans.append((a, len(prefix_ids)))
-            used.append(slot)
+            used.append(s)
+            n_b = max(1, (len(sub) + mic_tok - 1) // mic_tok)
+            for b in range(min(bins_per_slot, n_b)):
+                active_bins.add((s, b))
+
+        if not used:
+            return {"ids": [], "spans": [], "used": []}
+
+        used_set = set(used)
+        n_m = grid.num_micros
+        for mu_raw in fired_micros:
+            mu = int(mu_raw)
+            if mu < 0 or mu >= n_m:
+                continue
+            s = int(grid.micro_owner_slot[mu])
+            if s not in used_set:
+                continue
+            b = int(grid.micro_bin[mu])
+            if b == 0 and s > 0 and (s - 1) not in used_set:
+                prev_sub = _get_clean(s - 1)
+                if len(prev_sub) >= seg_tok:
+                    active_bins.add((s - 1, bins_per_slot - 1))
+            if b == bins_per_slot - 1 and (s + 1) not in used_set:
+                cur_sub = _get_clean(s)
+                next_sub = _get_clean(s + 1)
+                if len(cur_sub) >= seg_tok and next_sub:
+                    active_bins.add((s + 1, 0))
+
+        ordered_bins = sorted(active_bins)
+        sep_ids: Optional[List[int]] = None
+        prefix_ids: List[int] = []
+        prefix_spans: List[Span] = []
+        run_start = 0
+        prev_sb: Optional[Tuple[int, int]] = None
+
+        for s, b in ordered_bins:
+            sub = _get_clean(s)
+            t0 = b * mic_tok
+            t1 = len(sub) if b == bins_per_slot - 1 else min(len(sub), (b + 1) * mic_tok)
+            if t0 >= t1:
+                continue
+            piece = sub[t0:t1]
+            is_contiguous = False
+            if prev_sb is not None:
+                ps, pb = prev_sb
+                if s == ps and b == pb + 1:
+                    is_contiguous = True
+                elif s == ps + 1 and pb == bins_per_slot - 1 and b == 0 and len(_get_clean(ps)) >= seg_tok:
+                    is_contiguous = True
+
+            if prev_sb is not None and not is_contiguous:
+                prefix_spans.append((run_start, len(prefix_ids)))
+                if sep_ids is None:
+                    sep_ids = [int(x) for x in self.backend.tokenize("\n")]
+                prefix_ids.extend(sep_ids)
+                run_start = len(prefix_ids)
+
+            prefix_ids.extend(piece)
+            prev_sb = (s, b)
+
+        if prev_sb is not None:
+            prefix_spans.append((run_start, len(prefix_ids)))
 
         return {"ids": prefix_ids, "spans": prefix_spans, "used": used}
 
@@ -723,7 +720,7 @@ class Synaptica:
             query_ids = clean_ids
 
         rec = self.recall(query_ids, system=system)
-        pre = self._assemble_prefix(rec.order, edges=rec.edges)
+        pre = self._assemble_prefix(rec.order, edges=rec.edges, fired_micros=rec.fired_micros)
 
         if not callable(getattr(self.backend, "chat_frame_ids", None)):
             raise RuntimeError(f"{type(self.backend).__name__} must implement chat_frame_ids")

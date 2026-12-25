@@ -16,11 +16,11 @@
 > 使其最终适配你的需要，并让它工作的更好！
 
 $$
-\frac{\mathrm{d}V_i}{\mathrm{d}t} = b_i + \frac{E_{\mathrm{exc}} g_{\mathrm{den},i}(t)}{g_L + g_{\mathrm{den},i}(t)} - V_i, \qquad g_{\mathrm{den},i}(t) = \sum_{j \in \mathcal{S}(t)} g_{\mathrm{syn}}(j, i)
+\frac{\mathrm{d}V_i}{\mathrm{d}t} = \frac{E_{\mathrm{soma}} b_i}{(E_{\mathrm{soma}} - \theta_0) + b_i} + \frac{E_{\mathrm{exc}} g_{\mathrm{den},i}(t)}{g_L + g_{\mathrm{den},i}(t)} - V_i, \qquad g_{\mathrm{den},i}(t) = \sum_{j \in \mathcal{S}(t)} g_{\mathrm{syn}}(j, i)
 $$
 
 $$
-g_L = \theta_0 + \ln 2, \qquad E_{\mathrm{exc}} = \frac{1}{2}(3\theta_0 + \ln 2), \qquad \theta(n) = \theta_0 + \kappa n
+g_L = \theta_0 + \ln 2, \qquad E_{\mathrm{exc}} = \frac{1}{2}(3\theta_0 + \ln 2), \qquad E_{\mathrm{soma}} = 2E_{\mathrm{exc}}, \qquad \theta(N_{\mathrm{slot}}) = \theta_0 + \kappa N_{\mathrm{slot}}
 $$
 
 $$
@@ -77,10 +77,10 @@ $$
 \mathrm{NLS}(x) = -\ln\frac{\pi_{\text{tail}}}{2} + \frac{\ln K_{\text{ref}}}{3}\left(\frac{[x - q_0]_+}{q_1 - q_0}\right)^\gamma
 $$
 
-双几何与多层响应经 Šidák 有效重数校准及 Rényi 包络融合后，超出 $\theta_0$ 的微神经元对固化为对称突触电导 $g_{\text{syn}}$。流式小步追加时基于巩固统计量执行 `extend_online` 增量入图，规模达到 `consolidate_growth_ratio` 时自动执行全量巩固。
+双几何与多层响应基于经验尾秩 Copula 相关矩阵在正象限锥上执行 $\bar{\chi}^2$ 联合生存折叠，超出 $\theta_0$ 的微神经元对固化为对称突触电导 $g_{\text{syn}}$。流式小步追加时基于巩固统计量执行 `extend_online` 增量入图，规模达到 `consolidate_growth_ratio` 时自动执行全量巩固。
 
-3. **纯预填充查询转导**：查询词元与参考水塘统一套用后端 `chat_frame_ids` 聊天帧，单次截断预填充同时捕获用户语义跨度 `(Q_fwd_user, K_user)` 与轮次交接后缀 `Q_fwd_handoff`，在各 `sensory_layers` 完成双中心化球面与原尺度多通道 Weibull NLS 标定与跨层融合，输出每个微神经元的感觉驱动 $b_i$。
-4. **连续时间电导脉冲动力学与前缀组装**：微神经元膜电位由解析守恒参数驱动（漏电导 $g_L = \theta_0 + \ln 2$，兴奋反转电位 $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$，总稳态驱动 $D_i = b_i + \frac{E_{\text{exc}} g_{\text{den}, i}}{g_L + g_{\text{den}, i}}$），在稳态自适应阈值 $\theta(n) = \theta_0 + \kappa n$ 下按精确穿阈时间 $\Delta t = \ln\frac{D_i - V_i}{D_i - \theta(n)}$ 连续演化并沿突触电导触发多跳级联，最终按脉冲因果触发树与相邻槽连续合并规则拼装上下文前缀。
+3. **纯预填充查询转导**：查询词元与参考水塘统一套用后端 `chat_frame_ids` 聊天帧，单次截断预填充同时捕获用户语义跨度 `(Q_fwd_user, K_user)` 与轮次交接后缀 `Q_fwd_handoff`，在各 `sensory_layers` 对每个方向与几何流分别执行 Weibull NLS 极值标定，并经正象限 $\bar{\chi}^2$ 折叠跨通道与跨层响应，输出每个微神经元的感觉驱动 $b_i$。
+4. **Rall 双室电导脉冲动力学与顺时序重叠前缀组装**：微神经元膜电位由解析守恒参数驱动（漏电导 $g_L = \theta_0 + \ln 2$，树突反转电位 $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$，胞体反转电位 $E_{\text{soma}} = 2E_{\text{exc}}$，稳态驱动 $D_i = \frac{E_{\text{soma}} b_i}{(E_{\text{soma}} - \theta_0) + b_i} + \frac{E_{\text{exc}} g_{\text{den}, i}}{g_L + g_{\text{den}, i}}$），在宏柱（槽）级稳态自适应阈值 $\theta(N_{\text{slot}}) = \theta_0 + \kappa N_{\text{slot}}$ 下按精确穿阈时间 $\Delta t = \ln\frac{D_i - V_i}{D_i - \theta(N_{\text{slot}})}$ 连续演化并沿突触电导触发多跳级联；召回槽严格按全局时间轴升序拼接，对发放的槽边界微元自动向相邻槽无缝延伸 `1` 个微元跨度以保证连续覆盖。
 
 ## 评测
 
@@ -115,9 +115,9 @@ $$
 | 字段      | 默认值  | 说明                                                                                                               |
 | --------- | ------- | ------------------------------------------------------------------------------------------------------------------ |
 | `k_ref`   | `36.0`  | 参考候选基数，控制亚线性尾窗尺度与 Weibull 尾锚点比 $\rho = K_{\text{ref}}^{-1/3}$                                 |
-| `theta_0` | `1.66`  | 基础发放阈值（单位：nats），解析导出 $g_L = \theta_0 + \ln 2$ 与 $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$ |
-| `kappa`   | `0.025` | 全局群体发放稳态自适应斜率 $\theta(n) = \theta_0 + \kappa n$                                                       |
-| `alpha`   | `1.60`  | 逐头、跨通道与跨层融合的 Rényi 包络阶数                                                                            |
+| `theta_0` | `1.66`  | 基础发放阈值（单位：nats），解析导出 $g_L = \theta_0 + \ln 2$、$E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$ 与 $E_{\text{soma}} = 2E_{\text{exc}}$ |
+| `kappa`   | `0.025` | 宏柱（槽）级群体发放稳态自适应斜率 $\theta(N_{\text{slot}}) = \theta_0 + \kappa N_{\text{slot}}$                                                                |
+| `alpha`   | `1.60`  | 跨查询词元与注意力头的 Rényi 包络阶数                                                                                                                           |
 
 ### `SynapticaConfig`
 
@@ -166,7 +166,7 @@ $$
 ├── types.py            # Span 等共享类型
 ├── segmenter.py        # 写块定长切段
 ├── ann/
-│   ├── receptor.py     # 多几何受体、Weibull-Šidák-Rényi 标定与 int8 原型归档
+│   ├── receptor.py     # 多几何受体、Weibull-Copula 正象限 χ̄² 折叠与 int8 原型归档
 │   ├── fast_attn.py    # GQA 展开 SDPA 加速
 │   └── llm/
 │       ├── backend.py  # Hugging Face 语言模型后端

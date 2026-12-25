@@ -16,11 +16,11 @@ Providing an associative long-term memory and context expansion system for LLMs,
 > This will ensure it is ultimately tailored to your needs and performs even better!
 
 $$
-\frac{\mathrm{d}V_i}{\mathrm{d}t} = b_i + \frac{E_{\mathrm{exc}} g_{\mathrm{den},i}(t)}{g_L + g_{\mathrm{den},i}(t)} - V_i, \qquad g_{\mathrm{den},i}(t) = \sum_{j \in \mathcal{S}(t)} g_{\mathrm{syn}}(j, i)
+\frac{\mathrm{d}V_i}{\mathrm{d}t} = \frac{E_{\mathrm{soma}} b_i}{(E_{\mathrm{soma}} - \theta_0) + b_i} + \frac{E_{\mathrm{exc}} g_{\mathrm{den},i}(t)}{g_L + g_{\mathrm{den},i}(t)} - V_i, \qquad g_{\mathrm{den},i}(t) = \sum_{j \in \mathcal{S}(t)} g_{\mathrm{syn}}(j, i)
 $$
 
 $$
-g_L = \theta_0 + \ln 2, \qquad E_{\mathrm{exc}} = \frac{1}{2}(3\theta_0 + \ln 2), \qquad \theta(n) = \theta_0 + \kappa n
+g_L = \theta_0 + \ln 2, \qquad E_{\mathrm{exc}} = \frac{1}{2}(3\theta_0 + \ln 2), \qquad E_{\mathrm{soma}} = 2E_{\mathrm{exc}}, \qquad \theta(N_{\mathrm{slot}}) = \theta_0 + \kappa N_{\mathrm{slot}}
 $$
 
 $$
@@ -77,10 +77,10 @@ $$
 \mathrm{NLS}(x) = -\ln\frac{\pi_{\text{tail}}}{2} + \frac{\ln K_{\text{ref}}}{3}\left(\frac{[x - q_0]_+}{q_1 - q_0}\right)^\gamma
 $$
 
-Dual geometries and multiple receptor layers are combined through Šidák effective multiplicity and Rényi envelopes; micro-neuron pairs exceeding $\theta_0$ form symmetric synaptic conductances $g_{\text{syn}}$. Incremental writes wire new micro-neurons online via `extend_online` from cached consolidation statistics and trigger full re-consolidation once growth reaches `consolidate_growth_ratio`.
+Dual geometries and multiple receptor layers are folded through an empirical tail rank-copula positive-cone $\bar{\chi}^2$ survival operator; micro-neuron pairs exceeding $\theta_0$ form symmetric synaptic conductances $g_{\text{syn}}$. Incremental writes wire new micro-neurons online via `extend_online` from cached consolidation statistics and trigger full re-consolidation once growth reaches `consolidate_growth_ratio`.
 
-3. **Pure-prefill query transduction**: the user query and reference reservoir spans are framed uniformly through `chat_frame_ids`; a single truncated prefill pass captures the user semantic span `(Q_fwd_user, K_user)` and turn-handoff suffix `Q_fwd_handoff`, calibrating multi-channel raw and doubly-centered spherical Weibull NLS across `sensory_layers` into per-neuron sensory drives $b_i$.
-4. **Continuous-time conductance spiking & prefix assembly**: micro-neuron membrane potentials evolve under shunting conductance dynamics with analytically derived leak $g_L = \theta_0 + \ln 2$, excitatory reversal potential $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$, and steady-state drive $D_i = b_i + \frac{E_{\text{exc}} g_{\text{den}, i}}{g_L + g_{\text{den}, i}}$. Under homeostatic threshold $\theta(n) = \theta_0 + \kappa n$, exact threshold-crossing intervals $\Delta t = \ln\frac{D_i - V_i}{D_i - \theta(n)}$ advance multi-hop spike cascades across synaptic conductances, ordering recalled slots into a causal recruitment tree with contiguous slot merging.
+3. **Pure-prefill query transduction**: the user query and reference reservoir spans are framed uniformly through `chat_frame_ids`; a single truncated prefill pass captures the user semantic span `(Q_fwd_user, K_user)` and turn-handoff suffix `Q_fwd_handoff`, calibrating each directional and geometric stream independently into Weibull NLS units before folding across streams and `sensory_layers` via positive-cone $\bar{\chi}^2$ survival into per-neuron sensory drives $b_i$.
+4. **Rall two-compartment conductance spiking & chronological overlapping assembly**: micro-neuron membrane potentials evolve under two-compartment conductance dynamics with analytically derived leak $g_L = \theta_0 + \ln 2$, dendritic reversal potential $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$, somatic reversal potential $E_{\text{soma}} = 2E_{\text{exc}}$, and steady-state drive $D_i = \frac{E_{\text{soma}} b_i}{(E_{\text{soma}} - \theta_0) + b_i} + \frac{E_{\text{exc}} g_{\text{den}, i}}{g_L + g_{\text{den}, i}}$. Under macro-column (slot) homeostatic threshold $\theta(N_{\text{slot}}) = \theta_0 + \kappa N_{\text{slot}}$, exact threshold-crossing intervals $\Delta t = \ln\frac{D_i - V_i}{D_i - \theta(N_{\text{slot}})}$ advance multi-hop spike cascades across synaptic conductances; recalled slots are assembled strictly in ascending chronological order, seamlessly extending fired slot-boundary micro-neurons by one adjacent micro-neuron span across contiguous neighbors.
 
 ## Benchmarks
 
@@ -115,9 +115,9 @@ All arguments are keyword arguments.
 | Field     | Default | Description                                                                                                                          |
 | --------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `k_ref`   | `36.0`  | Reference candidate cardinality governing sub-linear tail window size and Weibull quantile ratio $\rho = K_{\text{ref}}^{-1/3}$      |
-| `theta_0` | `1.66`  | Base firing threshold (in nats); analytically defines $g_L = \theta_0 + \ln 2$ and $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$ |
-| `kappa`   | `0.025` | Homeostatic population threshold slope $\theta(n) = \theta_0 + \kappa n$                                                             |
-| `alpha`   | `1.60`  | Rényi envelope order across heads, channels, and receptor layers                                                                     |
+| `theta_0` | `1.66`  | Base firing threshold (in nats); analytically defines $g_L = \theta_0 + \ln 2$, $E_{\text{exc}} = \frac{1}{2}(3\theta_0 + \ln 2)$, and $E_{\text{soma}} = 2E_{\text{exc}}$ |
+| `kappa`   | `0.025` | Macro-column (slot) homeostatic threshold slope $\theta(N_{\text{slot}}) = \theta_0 + \kappa N_{\text{slot}}$                                                                       |
+| `alpha`   | `1.60`  | Rényi envelope order across query tokens and attention heads                                                                                                                        |
 
 ### `SynapticaConfig`
 
@@ -166,7 +166,7 @@ We welcome community contributions of backends for additional model architecture
 ├── types.py            # Shared types (Span, SYSTEM_PROMPT)
 ├── segmenter.py        # Fixed-length block segmentation
 ├── ann/
-│   ├── receptor.py     # Multi-geometry receptors, Weibull-Šidák-Rényi calibration, int8 archive
+│   ├── receptor.py     # Multi-geometry receptors, Weibull-copula positive-cone χ̄² folding, int8 archive
 │   ├── fast_attn.py    # GQA-expanded SDPA acceleration
 │   └── llm/
 │       ├── backend.py  # Hugging Face language-model backend

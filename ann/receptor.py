@@ -23,13 +23,15 @@ __all__ = [
     "as_gqa_4d",
     "batched_pos_median",
     "bmm_gqa",
+    "chibar_folded_nls",
     "invert_rotary_pos_emb",
     "pack_i8",
     "renyi_envelope",
     "renyi_envelope_dim0",
-    "sidak_multiplicity",
+    "solve_positive_cone_kkt",
     "strided_positions",
     "sublinear_tail_cap",
+    "tail_copula_correlation",
     "trimmed_ref_base",
     "unpack_i8",
     "weibull_nls_batched",
@@ -105,6 +107,22 @@ def unpack_i8(pack: Dict[str, Tensor]) -> Tensor:
     )
 
 
+def unpack_i8_slice(
+    pack: Dict[str, Tensor],
+    start: int,
+    end: int,
+    device: Optional[torch.device] = None,
+) -> Tensor:
+    mu = pack["mu_0"]
+    r = pack["r_i8"][start:end]
+    a = pack["alpha_f16"][start:end]
+    if device is not None:
+        mu = mu.to(device, non_blocking=True)
+        r = r.to(device, non_blocking=True)
+        a = a.to(device, non_blocking=True)
+    return mu.float() + r.float() * (1.0 / 127.0) * a.float().unsqueeze(-1)
+
+
 def as_gqa_4d(q: Tensor, h_kv: int) -> Tensor:
     if q.dim() == 4:
         return q
@@ -120,6 +138,42 @@ def bmm_gqa(q_bhgd: Tensor, k_hdp: Tensor) -> Tensor:
     q_flat = q_bhgd.permute(1, 0, 2, 3).reshape(h_kv, bsz * grp, d_dim)
     lg = torch.bmm(q_flat, k_hdp)
     return lg.view(h_kv, bsz, grp, n_p).permute(0, 2, 1, 3).reshape(h_kv * grp, bsz, n_p)
+
+
+def bmm_softmax_micro_mass(
+    q_bhgd: Tensor,
+    k_hdp: Tensor,
+    pm: Tensor,
+    num_m: int,
+    *,
+    shift_log: float = 0.0,
+    tile_p: int = 262144,
+) -> Tuple[Tensor, Tensor]:
+    bsz, h_kv, grp, _ = q_bhgd.shape
+    h_tot = h_kv * grp
+    n_p = int(k_hdp.size(2))
+    dev = q_bhgd.device
+    if n_p <= tile_p:
+        lg = bmm_gqa(q_bhgd, k_hdp).float()
+        lse = torch.logsumexp(lg, dim=-1, keepdim=True)
+        mh = torch.zeros((h_tot, bsz, num_m), dtype=torch.float32, device=dev)
+        mh.index_add_(2, pm, torch.exp(lg - lse + shift_log))
+        return mh, lse
+
+    mh = torch.zeros((h_tot, bsz, num_m), dtype=torch.float32, device=dev)
+    lse_run = torch.full((h_tot, bsz, 1), float("-inf"), dtype=torch.float32, device=dev)
+    for p0 in range(0, n_p, tile_p):
+        p1 = min(n_p, p0 + tile_p)
+        lg_t = bmm_gqa(q_bhgd, k_hdp[:, :, p0:p1]).float()
+        lse_t = torch.logsumexp(lg_t, dim=-1, keepdim=True)
+        if p0 == 0:
+            lse_new = lse_t
+        else:
+            lse_new = torch.logaddexp(lse_run, lse_t)
+            mh.mul_(torch.exp(lse_run - lse_new))
+        mh.index_add_(2, pm[p0:p1], torch.exp(lg_t - lse_new + shift_log))
+        lse_run = lse_new
+    return mh, lse_run
 
 
 def renyi_envelope_dim0(x: Tensor, alpha: float) -> Tensor:
@@ -211,25 +265,121 @@ def weibull_nls_batched(
     return nls_out, q0, d1, gamma, pi_tail, valid
 
 
-def sidak_multiplicity(nls_list: Sequence[Tensor], m_base: int, k_ref: float) -> float:
-    if len(nls_list) <= 1 or m_base <= 1:
-        return 1.0
+def tail_copula_correlation(st_sub: Tensor, m_base: int, k_ref: float = 36.0) -> Tensor:
+    n_l = int(st_sub.size(0))
+    n_tot_i = int(st_sub.size(-1))
+    dev = st_sub.device
+    if n_l <= 1 or m_base <= 1 or n_tot_i <= 2:
+        return torch.eye(n_l, dtype=torch.float32, device=dev)
+
     k_cap = sublinear_tail_cap(m_base, k_ref)
-    rho = k_ref ** (-1.0 / 3.0)
-    r1_floor = float(min(16, max(1, m_base // 2)))
-    r1 = max(r1_floor, 0.50 * rho * float(k_cap))
-    th = math.log(max(1.0, float(m_base) / r1))
-    masks = torch.stack([(nl[..., :m_base] > th).reshape(-1) for nl in nls_list], dim=0).float()
-    p_c = masks.mean(dim=-1)
-    keep = p_c > 1e-6
-    if not bool(keep.any()):
-        return 1.0
-    p_c = p_c[keep].clamp(1e-6, 0.95)
-    p_u = (masks[keep].amax(dim=0) > 0.0).float().mean().clamp(1e-6, 0.995)
-    denom = float(torch.log(1.0 - p_c).mean().item())
-    if abs(denom) < 1e-9:
-        return 1.0
-    return max(1.0, min(float(len(nls_list)), float(math.log(1.0 - float(p_u.item())) / denom)))
+    rho_anchor = k_ref ** (-1.0 / 3.0)
+    r1 = max(float(min(16, max(1, m_base // 2))), 0.50 * rho_anchor * float(k_cap))
+    p_target = min(0.45, max(1e-5, r1 / float(m_base)))
+    k_rank = max(1, min(n_tot_i - 1, int(round(p_target * float(n_tot_i)))))
+
+    th_vec = torch.topk(st_sub, k=k_rank + 1, dim=-1, largest=True, sorted=True).values[:, -1:].clamp_min(1e-6)
+    masks = (st_sub > th_vec).float()
+    p_vec = masks.mean(dim=-1)
+    p_joint = (masks @ masks.T) / float(n_tot_i)
+
+    pi = p_vec.unsqueeze(1)
+    pj = p_vec.unsqueeze(0)
+    p_ind = pi * pj
+    p_min = torch.minimum(pi, pj)
+    pij_c = torch.minimum(p_joint, p_min * 0.9999).clamp_min(1e-12)
+    ln_pij = torch.log(pij_c).clamp_max(-1e-9)
+    ln_ind = torch.log(p_ind.clamp_min(1e-15))
+    r_raw = (ln_ind / ln_pij - 1.0).clamp(0.0, 0.98)
+
+    valid = (pi > 1e-7) & (pi < 0.95) & (pj > 1e-7) & (pj < 0.95) & (p_joint > p_ind + 1e-12)
+    r_mat = torch.where(valid, r_raw, torch.zeros_like(r_raw))
+    r_mat.fill_diagonal_(1.0)
+
+    if n_l > 2:
+        evals, evecs = torch.linalg.eigh(r_mat)
+        r_psd = (evecs * evals.clamp_min(1e-3).unsqueeze(0)) @ evecs.T
+        d_inv = torch.rsqrt(torch.diagonal(r_psd).clamp_min(1e-6))
+        r_mat = (r_psd * d_inv.unsqueeze(0) * d_inv.unsqueeze(1)).clamp(0.0, 1.0)
+        r_mat.fill_diagonal_(1.0)
+    return r_mat
+
+
+def solve_positive_cone_kkt(u_flat: Tensor, r_mat: Tensor) -> Tensor:
+    n_l = int(u_flat.size(0))
+    if n_l == 1:
+        return u_flat
+    if n_l == 2:
+        rho = r_mat[0, 1].clamp(0.0, 0.98)
+        u0, u1 = u_flat[0], u_flat[1]
+        inv_det = 1.0 / (1.0 - rho * rho).clamp_min(1e-4)
+        c0 = u0 > rho * u1
+        c1 = u1 > rho * u0
+        both = c0 & c1
+        t0 = torch.where(both, (u0 - rho * u1) * inv_det, torch.where(c0, u0, torch.zeros_like(u0)))
+        t1 = torch.where(both, (u1 - rho * u0) * inv_det, torch.where(c1, u1, torch.zeros_like(u1)))
+        return torch.stack([t0, t1], dim=0)
+
+    r_off = r_mat - torch.eye(n_l, dtype=r_mat.dtype, device=r_mat.device)
+    theta = u_flat.clone()
+    for _ in range(8):
+        for l_idx in range(n_l):
+            inh = r_off[l_idx : l_idx + 1, :] @ theta
+            theta[l_idx : l_idx + 1, :] = 0.5 * theta[l_idx : l_idx + 1, :] + 0.5 * torch.relu(
+                u_flat[l_idx : l_idx + 1, :] - inh
+            )
+    for l_idx in range(n_l):
+        inh = r_off[l_idx : l_idx + 1, :] @ theta
+        theta[l_idx : l_idx + 1, :] = torch.relu(u_flat[l_idx : l_idx + 1, :] - inh)
+    return theta
+
+
+def chibar_folded_nls(nls_list: Sequence[Tensor], m_base: int, k_ref: float = 36.0) -> Tensor:
+    n_l = len(nls_list)
+    if n_l == 1:
+        return torch.relu(nls_list[0]).float()
+
+    orig_shape = nls_list[0].shape
+    st = torch.relu(torch.stack([x.float() for x in nls_list], dim=0))
+    u = torch.sqrt(2.0 * st)
+
+    st_sub = st[..., :m_base].reshape(n_l, -1)
+    r_mat = tail_copula_correlation(st_sub, m_base, k_ref)
+    frob2 = (r_mat * r_mat).sum().clamp_min(1.0)
+    l_eff = (float(n_l * n_l) / frob2).clamp(1.0, float(n_l))
+    ln_le = torch.log(l_eff)
+
+    st_flat = st.reshape(n_l, -1)
+    u_flat = u.reshape(n_l, -1)
+    theta = solve_positive_cone_kkt(u_flat, r_mat)
+
+    e_coord = 0.5 * (theta * u_flat).clamp_min(0.0)
+    q = e_coord.sum(dim=0)
+    z_max = st_flat.amax(dim=0)
+
+    sum_e2 = (e_coord * e_coord).sum(dim=0)
+    kappa = torch.where(sum_e2 > 1e-16, (q * q) / sum_e2.clamp_min(1e-16), torch.ones_like(q)).clamp(
+        1.0, float(n_l)
+    )
+    eta_dof = (l_eff - 1.0) / float(max(1, n_l - 1))
+    m_eff = torch.minimum(1.0 + eta_dof * (kappa - 1.0), l_eff).clamp_min(1.0)
+
+    m_d = m_eff.double()
+    q_d = q.double().clamp_min(1e-30)
+    surv_d = torch.special.gammaincc(m_d, q_d)
+    corr_d = (
+        1.0
+        + (m_d - 1.0) / q_d
+        + (m_d - 1.0) * (m_d - 2.0) / (q_d * q_d)
+        + (m_d - 1.0) * (m_d - 2.0) * (m_d - 3.0) / (q_d * q_d * q_d)
+    ).clamp_min(1e-12)
+    nlog_asym = q_d - (m_d - 1.0) * torch.log(q_d) + torch.lgamma(m_d) - torch.log(corr_d)
+    nlog_q = torch.where(q_d < 250.0, -torch.log(surv_d.clamp_min(1e-300)), nlog_asym).float()
+
+    j_cone = torch.relu(nlog_q - ln_le)
+    j_1sp = torch.relu(z_max - ln_le)
+    j_surv = torch.where(q > 0.0, torch.maximum(j_cone, j_1sp), torch.zeros_like(q))
+    return j_surv.reshape(orig_shape)
 
 
 class ProtoPackBuffer:
@@ -344,52 +494,100 @@ class Receptor:
         dev: torch.device,
         *,
         keep_online: bool = False,
+        proto_step: int = 65536,
+        tile_p: int = 262144,
     ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
-        pk = unpack_i8(layer_pack["pk_pack"]).to(dev)
-        n_p, h_kv, d_dim = pk.shape
+        pk_pack = layer_pack["pk_pack"]
+        qf_pack = layer_pack["qfwd_pack"]
+        qr_pack = layer_pack.get("qrev_pack") if "qrev_pack" in layer_pack else None
+
+        n_p, h_kv, d_dim = (int(x) for x in pk_pack["r_i8"].shape)
+        h_qf = int(qf_pack["r_i8"].size(1))
+        if h_kv <= 0 or h_qf < h_kv or (h_qf % h_kv) != 0:
+            raise ValueError(f"Incompatible query/key head counts: h_q={h_qf}, h_kv={h_kv}")
+        g_fwd = h_qf // h_kv
+        has_rev = qr_pack is not None
+        g_rev = (int(qr_pack["r_i8"].size(1)) // h_kv) if (has_rev and qr_pack is not None) else 0
+
         sqrt_d = math.sqrt(float(d_dim))
         ln_p = math.log(max(1, n_p))
-
-        qf = as_gqa_4d(unpack_i8(layer_pack["qfwd_pack"]).to(dev), h_kv)
-        g_fwd = int(qf.size(2))
-        has_rev = "qrev_pack" in layer_pack and layer_pack["qrev_pack"] is not None
-        qr = as_gqa_4d(unpack_i8(layer_pack["qrev_pack"]).to(dev), h_kv) if has_rev else None
-        g_rev = int(qr.size(2)) if qr is not None else 0
+        keep_q_cpu = dev.type == "cuda" and num_m > 131072
+        q_store_dev = torch.device("cpu") if keep_q_cpu else dev
 
         cnt_4d = cnt.view(num_m, 1, 1, 1)
-        qfr = torch.zeros((num_m, h_kv, g_fwd, d_dim), device=dev)
-        qfr.index_add_(0, pm, qf)
+        k_raw = torch.empty((h_kv, d_dim, n_p), dtype=torch.float16, device=dev)
+        qfr = torch.zeros((num_m, h_kv, g_fwd, d_dim), dtype=torch.float32, device=dev)
+        qrr = torch.zeros((num_m, h_kv, g_rev, d_dim), dtype=torch.float32, device=dev) if g_rev > 0 else None
+
+        sum_pk = torch.zeros((1, h_kv, d_dim), dtype=torch.float64, device=dev)
+        sum_qf = torch.zeros((1, h_kv, g_fwd, d_dim), dtype=torch.float64, device=dev)
+        sum_qr = torch.zeros((1, h_kv, g_rev, d_dim), dtype=torch.float64, device=dev) if g_rev > 0 else None
+
+        step = max(1, int(proto_step))
+        for p0 in range(0, n_p, step):
+            p1 = min(n_p, p0 + step)
+            pm_s = pm[p0:p1]
+
+            pk_s = unpack_i8_slice(pk_pack, p0, p1, dev)
+            k_raw[:, :, p0:p1] = pk_s.permute(1, 2, 0).to(torch.float16)
+            sum_pk.add_(pk_s.double().sum(dim=0, keepdim=True))
+            del pk_s
+
+            qf_s = as_gqa_4d(unpack_i8_slice(qf_pack, p0, p1, dev), h_kv)
+            qfr.index_add_(0, pm_s, qf_s)
+            sum_qf.add_(qf_s.double().sum(dim=0, keepdim=True))
+            del qf_s
+
+            if g_rev > 0 and qr_pack is not None and qrr is not None and sum_qr is not None:
+                qr_s = as_gqa_4d(unpack_i8_slice(qr_pack, p0, p1, dev), h_kv)
+                qrr.index_add_(0, pm_s, qr_s)
+                sum_qr.add_(qr_s.double().sum(dim=0, keepdim=True))
+                del qr_s
+
         qfr.div_(cnt_4d)
         q_raw_parts = [qfr]
-        if qr is not None:
-            qrr = torch.zeros((num_m, h_kv, g_rev, d_dim), device=dev)
-            qrr.index_add_(0, pm, qr)
+        if qrr is not None:
             qrr.div_(cnt_4d)
             q_raw_parts.append(qrr)
-        q_raw = (torch.cat(q_raw_parts, dim=2) / sqrt_d).contiguous().to(torch.float16)
-        k_raw = pk.permute(1, 2, 0).contiguous().to(torch.float16)
-        del qfr, q_raw_parts
+        q_raw = (torch.cat(q_raw_parts, dim=2) / sqrt_d).to(dtype=torch.float16, device=q_store_dev).contiguous()
+        del qfr, qrr, q_raw_parts
 
-        mu_pk = pk.mean(dim=0, keepdim=True)
-        mu_qf = qf.mean(dim=0, keepdim=True)
-        pk_c = F.normalize(pk - mu_pk, p=2, dim=-1, eps=1e-6)
-        qf_c = F.normalize(qf - mu_qf, p=2, dim=-1, eps=1e-6)
-        qfs = torch.zeros((num_m, h_kv, g_fwd, d_dim), device=dev)
-        qfs.index_add_(0, pm, qf_c)
+        inv_np = 1.0 / float(max(1, n_p))
+        mu_pk = (sum_pk * inv_np).float()
+        mu_qf = (sum_qf * inv_np).float()
+        mu_qr = (sum_qr * inv_np).float() if sum_qr is not None else None
+        del sum_pk, sum_qf, sum_qr
+
+        k_sph = torch.empty((h_kv, d_dim, n_p), dtype=torch.float16, device=dev)
+        qfs = torch.zeros((num_m, h_kv, g_fwd, d_dim), dtype=torch.float32, device=dev)
+        qrs = torch.zeros((num_m, h_kv, g_rev, d_dim), dtype=torch.float32, device=dev) if g_rev > 0 else None
+
+        for p0 in range(0, n_p, step):
+            p1 = min(n_p, p0 + step)
+            pm_s = pm[p0:p1]
+
+            pk_c = F.normalize(unpack_i8_slice(pk_pack, p0, p1, dev) - mu_pk, p=2, dim=-1, eps=1e-6)
+            k_sph[:, :, p0:p1] = pk_c.permute(1, 2, 0).to(torch.float16)
+            del pk_c
+
+            qf_c = F.normalize(as_gqa_4d(unpack_i8_slice(qf_pack, p0, p1, dev), h_kv) - mu_qf, p=2, dim=-1, eps=1e-6)
+            qfs.index_add_(0, pm_s, qf_c)
+            del qf_c
+
+            if g_rev > 0 and qr_pack is not None and qrs is not None and mu_qr is not None:
+                qr_c = F.normalize(
+                    as_gqa_4d(unpack_i8_slice(qr_pack, p0, p1, dev), h_kv) - mu_qr, p=2, dim=-1, eps=1e-6
+                )
+                qrs.index_add_(0, pm_s, qr_c)
+                del qr_c
+
         qfs = F.normalize(qfs, p=2, dim=-1, eps=1e-6)
         q_sph_parts = [qfs]
-        mu_qr: Optional[Tensor] = None
-        if qr is not None:
-            mu_qr = qr.mean(dim=0, keepdim=True)
-            qr_c = F.normalize(qr - mu_qr, p=2, dim=-1, eps=1e-6)
-            qrs = torch.zeros((num_m, h_kv, g_rev, d_dim), device=dev)
-            qrs.index_add_(0, pm, qr_c)
+        if qrs is not None:
             qrs = F.normalize(qrs, p=2, dim=-1, eps=1e-6)
             q_sph_parts.append(qrs)
-            del qr_c, qrs
-        q_sph = (torch.cat(q_sph_parts, dim=2) * sqrt_d).contiguous().to(torch.float16)
-        k_sph = pk_c.permute(1, 2, 0).contiguous().to(torch.float16)
-        del pk, qf, qr, pk_c, qf_c, qfs, q_sph_parts
+        q_sph = (torch.cat(q_sph_parts, dim=2) * sqrt_d).to(dtype=torch.float16, device=q_store_dev).contiguous()
+        del qfs, qrs, q_sph_parts
 
         h_fwd = h_kv * g_fwd
         h_tot = h_kv * (g_fwd + g_rev)
@@ -397,23 +595,22 @@ class Receptor:
         rr_c, rs_c = [], []
         for r0 in range(0, n_ref, 128):
             rr = ref_rows[r0 : r0 + 128]
+            rr_q = rr.cpu() if keep_q_cpu else rr
             bc = int(rr.numel())
             cols = rr.view(1, bc, 1).expand(h_tot, -1, -1)
 
-            lg1 = bmm_gqa(q_raw.index_select(0, rr), k_raw).float()
-            mh1 = torch.zeros((h_tot, bc, num_m), device=dev)
-            mh1.index_add_(2, pm, torch.exp(lg1 - torch.logsumexp(lg1, dim=-1, keepdim=True)))
+            qr_sub = q_raw.index_select(0, rr_q).to(dev, non_blocking=True)
+            mh1, _ = bmm_softmax_micro_mass(qr_sub, k_raw, pm, num_m, tile_p=tile_p)
             mh1.scatter_(2, cols, 0.0)
             rr_c.append(mh1.permute(1, 0, 2).cpu())
-            del lg1, mh1
+            del qr_sub, mh1
 
-            lg2 = bmm_gqa(q_sph.index_select(0, rr), k_sph).float()
-            mh2 = torch.zeros((h_tot, bc, num_m), device=dev)
-            mh2.index_add_(2, pm, torch.exp(lg2 - torch.logsumexp(lg2, dim=-1, keepdim=True) + ln_p))
+            qs_sub = q_sph.index_select(0, rr_q).to(dev, non_blocking=True)
+            mh2, _ = bmm_softmax_micro_mass(qs_sub, k_sph, pm, num_m, shift_log=ln_p, tile_p=tile_p)
             mh2 = (mh2 * inv_sq).pow(2.0 * self.cfg.alpha)
             mh2.scatter_(2, cols, 0.0)
             rs_c.append(mh2.permute(1, 0, 2).cpu())
-            del lg2, mh2
+            del qs_sub, mh2
 
         cb_raw = trimmed_ref_base(torch.cat(rr_c, dim=0)).to(dev)
         cb_sph = trimmed_ref_base(torch.cat(rs_c, dim=0)).to(dev)
@@ -426,6 +623,8 @@ class Receptor:
             "q_sph": q_sph,
             "k_sph": k_sph,
             "cb_sph": cb_sph,
+            "q_on_cpu": keep_q_cpu,
+            "tile_p": int(tile_p),
             "n_p": n_p,
             "ln_p": ln_p,
             "h_kv": h_kv,
@@ -470,7 +669,6 @@ class Receptor:
                 "gam_s": torch.empty((num_m, 1), dtype=torch.float32),
                 "pit_s": torch.empty((num_m, 1), dtype=torch.float32),
                 "val_s": torch.empty((num_m, 1), dtype=torch.bool),
-                "ln_beff": torch.empty((num_m, 1), dtype=torch.float32),
             }
         return gpu_st, online_st
 
@@ -489,34 +687,32 @@ class Receptor:
     ) -> Tensor:
         bc = u1 - u0
         h_tot, h_fwd = int(st["h_tot"]), int(st["h_fwd"])
+        tile_p = int(st.get("tile_p", 262144))
+        q_on_cpu = bool(st.get("q_on_cpu", False))
         cols = rows.view(1, bc, 1).expand(h_tot, -1, -1)
 
-        lg1 = bmm_gqa(st["q_raw"].index_select(0, rows), st["k_raw"]).float()
-        lse1 = torch.logsumexp(lg1, dim=-1, keepdim=True)
-        mh1 = torch.zeros((h_tot, bc, num_m), device=dev)
-        mh1.index_add_(2, pm, torch.exp(lg1 - lse1))
+        qr_sub = st["q_raw"][u0:u1].to(dev, non_blocking=True) if q_on_cpu else st["q_raw"].index_select(0, rows)
+        mh1, lse1 = bmm_softmax_micro_mass(qr_sub, st["k_raw"], pm, num_m, tile_p=tile_p)
         mh1.scatter_(2, cols, 0.0)
         r1 = mh1 / st["cb_raw"].unsqueeze(1)
         med1 = batched_pos_median(r1)
         x1 = self._pool_directional(torch.log1p(torch.relu(r1 / med1 - 1.0)), h_fwd, h_tot)
-        del lg1, mh1, r1
+        del qr_sub, mh1, r1
 
-        lg2 = bmm_gqa(st["q_sph"].index_select(0, rows), st["k_sph"]).float()
-        lse2 = torch.logsumexp(lg2, dim=-1, keepdim=True)
-        mh2 = torch.zeros((h_tot, bc, num_m), device=dev)
-        mh2.index_add_(2, pm, torch.exp(lg2 - lse2 + float(st["ln_p"])))
+        qs_sub = st["q_sph"][u0:u1].to(dev, non_blocking=True) if q_on_cpu else st["q_sph"].index_select(0, rows)
+        mh2, lse2 = bmm_softmax_micro_mass(
+            qs_sub, st["k_sph"], pm, num_m, shift_log=float(st["ln_p"]), tile_p=tile_p
+        )
         mh2 = (mh2 * inv_sq).pow(2.0 * self.cfg.alpha)
         mh2.scatter_(2, cols, 0.0)
         r2 = mh2 / st["cb_sph"].unsqueeze(1)
         med2 = batched_pos_median(r2)
         x2 = self._pool_directional(torch.log1p(torch.relu(r2 / med2 - 1.0)), h_fwd, h_tot)
-        del lg2, mh2, r2
+        del qs_sub, mh2, r2
 
         nls_r, q0_r, d1_r, gam_r, pit_r, val_r = weibull_nls_batched(x1, num_m - 1, num_m - 1, self.cfg.k_ref)
         nls_s, q0_s, d1_s, gam_s, pit_s, val_s = weibull_nls_batched(x2, num_m - 1, num_m - 1, self.cfg.k_ref)
-        b_eff = sidak_multiplicity([nls_r, nls_s], num_m, self.cfg.k_ref)
-        ln_beff = math.log(b_eff)
-        nls = torch.relu(torch.maximum(nls_r, nls_s) - ln_beff)
+        nls = chibar_folded_nls([nls_r, nls_s], num_m, self.cfg.k_ref)
         if online_st is not None:
             online_st["lse_raw"][:, u0:u1] = lse1.squeeze(-1).cpu()
             online_st["lse_sph"][:, u0:u1] = lse2.squeeze(-1).cpu()
@@ -532,7 +728,6 @@ class Receptor:
             online_st["gam_s"][u0:u1] = gam_s.cpu()
             online_st["pit_s"][u0:u1] = pit_s.cpu()
             online_st["val_s"][u0:u1] = val_s.cpu()
-            online_st["ln_beff"][u0:u1] = ln_beff
         return nls
 
     @torch.inference_mode()
@@ -616,9 +811,9 @@ class Receptor:
             )
             return torch.where((x_mat > q0_m) & val_m, raw_n, torch.zeros_like(x_mat))
 
-        nls_in = torch.relu(
-            torch.maximum(_apply_stored_nls(x1_in, "r"), _apply_stored_nls(x2_in, "s")) - ost["ln_beff"].to(dev)
-        )
+        nls_in = chibar_folded_nls(
+            [_apply_stored_nls(x1_in, "r").T, _apply_stored_nls(x2_in, "s").T], num_m, self.cfg.k_ref
+        ).T
 
         cnt_4d = cnt_new.view(n_new, 1, 1, 1)
         qfr_n = torch.zeros((n_new, h_kv, g_fwd, d_dim), device=dev)
@@ -672,8 +867,7 @@ class Receptor:
 
         nls_out_r, _, _, _, _, _ = weibull_nls_batched(x1_o, num_m, num_m, self.cfg.k_ref)
         nls_out_s, _, _, _, _, _ = weibull_nls_batched(x2_o, num_m, num_m, self.cfg.k_ref)
-        b_eff_o = sidak_multiplicity([nls_out_r, nls_out_s], num_m, self.cfg.k_ref)
-        nls_out = torch.relu(torch.maximum(nls_out_r, nls_out_s) - math.log(b_eff_o))
+        nls_out = chibar_folded_nls([nls_out_r, nls_out_s], num_m, self.cfg.k_ref)
         return nls_in, nls_out
 
     @torch.inference_mode()
@@ -731,152 +925,101 @@ class Receptor:
             g_rev = 0
             qr_t = qr_c_t = mu_pk_d = None
 
-        def _score_raw(q_list: Sequence[Tensor], proto_hdp: Tensor, h_proto: int, agg: str) -> Tensor:
-            q_gs = [as_gqa_4d(qt.to(dev, dtype=torch.float32) / sqrt_d, h_proto).to(torch.float16) for qt in q_list]
-            h_tot = h_proto * int(q_gs[0].size(2))
-            lses = [torch.full((h_tot, int(qg.size(0))), float("-inf"), device=dev) for qg in q_gs]
-            for p0 in range(0, n_p, 65536):
-                pc_s = proto_hdp[:, :, p0 : p0 + 65536]
-                for i, qg in enumerate(q_gs):
-                    lses[i] = torch.logaddexp(lses[i], torch.logsumexp(bmm_gqa(qg, pc_s).float(), dim=-1))
-            mhs = [torch.zeros((h_tot, int(qg.size(0)), num_m), device=dev) for qg in q_gs]
-            for p0 in range(0, n_p, 65536):
-                pc_s = proto_hdp[:, :, p0 : p0 + 65536]
-                pm_s = pm[p0 : p0 + 65536]
-                for i, qg in enumerate(q_gs):
-                    mhs[i].index_add_(2, pm_s, torch.exp(bmm_gqa(qg, pc_s).float() - lses[i].unsqueeze(-1)))
+        def _score_stream(
+            q_all: Sequence[Tensor],
+            proto_hdp: Tensor,
+            h_proto: int,
+            sub_mu: Optional[Tensor],
+            norm_sph: bool,
+            agg: str,
+        ) -> Tensor:
+            parts: List[Tensor] = []
+            spans: List[Tuple[int, int]] = []
+            off = 0
+            for qt in q_all:
+                qg = qt.to(dev, dtype=torch.float32)
+                if sub_mu is not None:
+                    qg = qg - sub_mu
+                qg = (F.normalize(qg, p=2, dim=-1, eps=1e-6) * sqrt_d) if norm_sph else (qg / sqrt_d)
+                qg4 = as_gqa_4d(qg, h_proto).to(torch.float16)
+                nt = int(qg4.size(0))
+                parts.append(qg4)
+                spans.append((off, off + nt))
+                off += nt
+            q_packed = torch.cat(parts, dim=0)
+            sh = ln_p if norm_sph else 0.0
             outs: List[Tensor] = []
-            for mh in mhs:
+            for s0, s1 in spans:
+                mh, _ = bmm_softmax_micro_mass(
+                    q_packed[s0:s1], proto_hdp, pm, num_m, shift_log=sh, tile_p=262144
+                )
+                if norm_sph:
+                    mh = (mh * inv_sq).pow(2.0 * cfg.alpha)
                 if agg == "renyi":
                     red = torch.pow(mh.clamp_min(1e-12).pow(cfg.alpha).mean(dim=1), 1.0 / cfg.alpha)
                 else:
                     red = mh.amax(dim=1)
-                outs.append(red.cpu())
+                outs.append(red)
             return torch.stack(outs, dim=0)
 
-        def _score_sph(
-            q_list: Sequence[Tensor],
-            proto_c_hdp: Tensor,
-            h_proto: int,
-            sub_mu: Optional[Tensor],
-            agg: str,
-        ) -> Tensor:
-            q_gs = []
-            for qt in q_list:
-                qg = qt.to(dev, dtype=torch.float32)
-                if sub_mu is not None:
-                    qg = qg - sub_mu
-                qg = F.normalize(qg, p=2, dim=-1, eps=1e-6) * sqrt_d
-                q_gs.append(as_gqa_4d(qg, h_proto).to(torch.float16))
-            h_tot = h_proto * int(q_gs[0].size(2))
-            lses = [torch.full((h_tot, int(qg.size(0))), float("-inf"), device=dev) for qg in q_gs]
-            for p0 in range(0, n_p, 65536):
-                pc_s = proto_c_hdp[:, :, p0 : p0 + 65536]
-                for i, qg in enumerate(q_gs):
-                    lses[i] = torch.logaddexp(lses[i], torch.logsumexp(bmm_gqa(qg, pc_s).float(), dim=-1))
-            mhs = [torch.zeros((h_tot, int(qg.size(0)), num_m), device=dev) for qg in q_gs]
-            for p0 in range(0, n_p, 65536):
-                pc_s = proto_c_hdp[:, :, p0 : p0 + 65536]
-                pm_s = pm[p0 : p0 + 65536]
-                for i, qg in enumerate(q_gs):
-                    mhs[i].index_add_(2, pm_s, torch.exp(bmm_gqa(qg, pc_s).float() - lses[i].unsqueeze(-1) + ln_p))
-            outs_s: List[Tensor] = []
-            for mh in mhs:
-                mp = (mh * inv_sq).pow(2.0 * cfg.alpha)
-                outs_s.append((mp.mean(dim=1) if agg == "mean" else mp.amax(dim=1)).cpu())
-            return torch.stack(outs_s, dim=0)
-
-        def _cb(rf_m: Tensor) -> Tensor:
-            cb = trimmed_ref_base(rf_m)
+        def _stream_envelopes(all_qhm: Tensor, n_r: int) -> Tensor:
+            cb = trimmed_ref_base(all_qhm[:n_r])
             if num_m > m_base:
                 cb[:, m_base:] = cb[:, :m_base].median(dim=-1, keepdim=True).values
-            return cb
+            ev_qhm = all_qhm[n_r:]
+            rat_hbm = (ev_qhm / cb.unsqueeze(0)).permute(1, 0, 2)
+            med_hb1 = batched_pos_median(rat_hbm[:, :, :m_base])
+            lr_hbm = torch.log1p(torch.relu(rat_hbm / med_hb1 - 1.0))
+            return renyi_envelope_dim0(lr_hbm, cfg.alpha)
 
-        def _lr_pos(ev_hm: Tensor, cb_hm: Tensor) -> Tensor:
-            rat = ev_hm / cb_hm
-            out = torch.zeros_like(rat)
-            for h in range(int(rat.size(0))):
-                rh = rat[h, :m_base]
-                pos = rh[rh > 0.0]
-                med = float(pos.median().item()) if pos.numel() else 1.0
-                out[h] = torch.log1p(torch.relu(rat[h] / max(med, 1e-12) - 1.0))
-            return out
-
-        qfu_r = [self._mask_tokens(r["q_fwd_user"], r["sem_mask"]) for r in refs]
-        qfu_e = [self._mask_tokens(e["q_fwd_user"], e["sem_mask"]) for e in evals]
-        mu_qf_d = as_gqa_4d(torch.cat(qfu_r, dim=0), h_kv).mean(dim=0, keepdim=True)
+        n_r = len(refs)
+        all_items = list(refs) + list(evals)
+        qfu_all = [self._mask_tokens(q["q_fwd_user"], q["sem_mask"]) for q in all_items]
+        mu_qf_d = as_gqa_4d(torch.cat(qfu_all[:n_r], dim=0), h_kv).mean(dim=0, keepdim=True)
         mu_qf_flat = mu_qf_d.reshape(1, -1, d_dim).to(dev)
-        mu_qf_eval = mu_qf_d.to(dev) if qfu_r[0].dim() == 4 else mu_qf_flat
+        mu_qf_eval = mu_qf_d.to(dev) if qfu_all[0].dim() == 4 else mu_qf_flat
 
-        cbfs = _cb(_score_raw(qfu_r, pk_t, h_kv, "renyi"))
-        ev_fs = _score_raw(qfu_e, pk_t, h_kv, "renyi")
-        cbfr = _cb(_score_sph(qfu_r, pk_c_t, h_kv, mu_qf_eval, "mean"))
-        ev_fr = _score_sph(qfu_e, pk_c_t, h_kv, mu_qf_eval, "mean")
+        stream_envs: List[Tensor] = [
+            _stream_envelopes(_score_stream(qfu_all, pk_t, h_kv, None, False, "renyi"), n_r),
+            _stream_envelopes(_score_stream(qfu_all, pk_c_t, h_kv, mu_qf_eval, True, "renyi"), n_r),
+        ]
 
         if has_rev and qr_t is not None and qr_c_t is not None:
-            ku_r = [
-                self._mask_tokens(r["k_user"], r["sem_mask"])
+            ku_all = [
+                self._mask_tokens(q["k_user"], q["sem_mask"])
                 .unsqueeze(2)
                 .expand(-1, -1, g_rev, -1)
                 .reshape(-1, h_kv * g_rev, d_dim)
-                for r in refs
-            ]
-            ku_e = [
-                self._mask_tokens(e["k_user"], e["sem_mask"])
-                .unsqueeze(2)
-                .expand(-1, -1, g_rev, -1)
-                .reshape(-1, h_kv * g_rev, d_dim)
-                for e in evals
+                for q in all_items
             ]
             mu_ku_exp = (
                 mu_pk_d.unsqueeze(2).expand(-1, -1, g_rev, -1).reshape(1, h_kv * g_rev, d_dim)
                 if mu_pk_d is not None
                 else None
             )
-            cbrs = _cb(_score_raw(ku_r, qr_t, h_kv * g_rev, "max"))
-            ev_rs = _score_raw(ku_e, qr_t, h_kv * g_rev, "max")
-            cbrr = _cb(_score_sph(ku_r, qr_c_t, h_kv * g_rev, mu_ku_exp, "mean"))
-            ev_rr = _score_sph(ku_e, qr_c_t, h_kv * g_rev, mu_ku_exp, "mean")
-        else:
-            cbrs = ev_rs = cbrr = ev_rr = None
+            stream_envs.append(_stream_envelopes(_score_stream(ku_all, qr_t, h_kv * g_rev, None, False, "renyi"), n_r))
+            stream_envs.append(
+                _stream_envelopes(_score_stream(ku_all, qr_c_t, h_kv * g_rev, mu_ku_exp, True, "renyi"), n_r)
+            )
 
-        has_ho = all(("q_fwd_handoff" in e and e["q_fwd_handoff"] is not None) for e in evals) and all(
-            ("q_fwd_handoff" in r and r["q_fwd_handoff"] is not None) for r in refs
-        )
+        has_ho = all(("q_fwd_handoff" in q and q["q_fwd_handoff"] is not None) for q in all_items)
         if has_ho:
-            qh_r = [r["q_fwd_handoff"].float() for r in refs]
-            qh_e = [e["q_fwd_handoff"].float() for e in evals]
-            mu_qh = mu_qf_d.to(dev) if qh_r[0].dim() == 4 else mu_qf_flat
-            cbhs = _cb(_score_raw(qh_r, pk_t, h_kv, "max"))
-            ev_hs = _score_raw(qh_e, pk_t, h_kv, "max")
-            cbhr = _cb(_score_sph(qh_r, pk_c_t, h_kv, mu_qh, "max"))
-            ev_hr = _score_sph(qh_e, pk_c_t, h_kv, mu_qh, "max")
-        else:
-            cbhs = ev_hs = cbhr = ev_hr = None
+            qh_all = [q["q_fwd_handoff"].float() for q in all_items]
+            mu_qh = mu_qf_d.to(dev) if qh_all[0].dim() == 4 else mu_qf_flat
+            stream_envs.append(_stream_envelopes(_score_stream(qh_all, pk_t, h_kv, None, False, "max"), n_r))
+            stream_envs.append(_stream_envelopes(_score_stream(qh_all, pk_c_t, h_kv, mu_qh, True, "max"), n_r))
 
         del pk_t, pk_c_t, qr_t, qr_c_t, mu_pk_d, mu_qf_d, pm
 
-        xr_rows: List[Tensor] = []
-        xs_rows: List[Tensor] = []
-        for qi in range(len(evals)):
-            r_parts = [renyi_envelope_dim0(_lr_pos(ev_fs[qi], cbfs), cfg.alpha)]
-            s_parts = [renyi_envelope_dim0(_lr_pos(ev_fr[qi], cbfr), cfg.alpha)]
-            if has_rev and ev_rs is not None and cbrs is not None and ev_rr is not None and cbrr is not None:
-                r_parts.append(renyi_envelope_dim0(_lr_pos(ev_rs[qi], cbrs), cfg.alpha))
-                s_parts.append(renyi_envelope_dim0(_lr_pos(ev_rr[qi], cbrr), cfg.alpha))
-            if has_ho and ev_hs is not None and cbhs is not None and ev_hr is not None and cbhr is not None:
-                r_parts.append(renyi_envelope_dim0(_lr_pos(ev_hs[qi], cbhs), cfg.alpha))
-                s_parts.append(renyi_envelope_dim0(_lr_pos(ev_hr[qi], cbhr), cfg.alpha))
-            xr_rows.append(torch.stack(r_parts, dim=0).amax(dim=0))
-            xs_rows.append(torch.stack(s_parts, dim=0).amax(dim=0))
-
-        nls_r, _, _, _, _, _ = weibull_nls_batched(torch.stack(xr_rows, dim=0).to(dev), m_base, m_base, cfg.k_ref)
-        nls_s, _, _, _, _, _ = weibull_nls_batched(torch.stack(xs_rows, dim=0).to(dev), m_base, m_base, cfg.k_ref)
-        nls_out: List[Tensor] = []
-        for qi in range(len(evals)):
-            b_eff = sidak_multiplicity([nls_r[qi], nls_s[qi]], m_base, cfg.k_ref)
-            nls_out.append(torch.relu(torch.maximum(nls_r[qi], nls_s[qi]) - math.log(b_eff)).cpu())
-        return torch.stack(nls_out, dim=0)
+        n_q = len(evals)
+        n_s = len(stream_envs)
+        st_flat = torch.stack(stream_envs, dim=0).reshape(n_s * n_q, num_m)
+        z_all, _, _, _, _, _ = weibull_nls_batched(st_flat, m_base, m_base, cfg.k_ref)
+        z_sq = z_all.view(n_s, n_q, num_m)
+        return torch.stack(
+            [chibar_folded_nls([z_sq[s_i, qi] for s_i in range(n_s)], m_base, cfg.k_ref).cpu() for qi in range(n_q)],
+            dim=0,
+        )
 
 
 class ReceptorArchive:
@@ -1149,12 +1292,9 @@ class SynapticaSNN:
         self.solver = ConductanceSNN(cfg)
 
     def _combine_nls(self, nls_per_layer: Sequence[Tensor], m_eff: int, m_base_sidak: int) -> Tensor:
-        cfg = self.cfg
-        l_eff = sidak_multiplicity(nls_per_layer, m_base_sidak, cfg.k_ref)
-        k_layer = cfg.k_ref * (l_eff ** (-1.0 / cfg.alpha))
-        shift = math.log(max(k_layer, 1e-6)) - math.log(max(1, m_eff))
-        ev_list = [torch.where(nl > 0.0, torch.relu(nl + shift), torch.zeros_like(nl)) for nl in nls_per_layer]
-        return renyi_envelope(ev_list, cfg.alpha)
+        j_surv = chibar_folded_nls(nls_per_layer, m_base_sidak, self.cfg.k_ref)
+        shift = math.log(max(self.cfg.k_ref, 1e-6)) - math.log(float(max(1, m_eff)))
+        return torch.where(j_surv > 0.0, torch.relu(j_surv + shift), torch.zeros_like(j_surv))
 
     @torch.inference_mode()
     def consolidate(
@@ -1312,19 +1452,8 @@ class SynapticaSNN:
             nls_in_ls.append(ni)
             nls_out_ls.append(no)
 
-        l_eff = sidak_multiplicity(nls_out_ls, num_m, self.cfg.k_ref)
-        k_layer = self.cfg.k_ref * (l_eff ** (-1.0 / self.cfg.alpha))
-        sh_in = math.log(max(k_layer, 1e-6)) - math.log(max(1, num_m - 1))
-        sh_out = math.log(max(k_layer, 1e-6)) - math.log(max(1, num_m))
-
-        ec_in = renyi_envelope(
-            [torch.where(nl > 0.0, torch.relu(nl + sh_in), torch.zeros_like(nl)) for nl in nls_in_ls],
-            self.cfg.alpha,
-        ).cpu()
-        ec_out = renyi_envelope(
-            [torch.where(nl > 0.0, torch.relu(nl + sh_out), torch.zeros_like(nl)) for nl in nls_out_ls],
-            self.cfg.alpha,
-        ).cpu()
+        ec_in = self._combine_nls([ni.T for ni in nls_in_ls], num_m - 1, num_m).T.cpu()
+        ec_out = self._combine_nls(nls_out_ls, num_m, num_m).cpu()
 
         adj_out: Dict[int, Dict[int, float]] = defaultdict(
             dict,
